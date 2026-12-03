@@ -1,5 +1,5 @@
 CRIMSON DESERT - EQUIP HIDE
-Version 0.12.0
+Version 0.12.1
 
 REQUIREMENTS:
 - Crimson Desert (Steam version)
