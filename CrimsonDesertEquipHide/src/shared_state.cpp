@@ -20,6 +20,7 @@ namespace EquipHide
         std::atomic<bool> s_fallback_mode{false};
         std::atomic<bool> s_independent_toggle{false};
         std::atomic<bool> s_cascade_fix{false};
+        std::atomic<bool> s_rt_shadow_fix{true};
 
         std::atomic<bool> s_shutdown_requested{false};
         std::atomic<bool> s_deferred_scan_pending{false};
@@ -67,6 +68,10 @@ namespace EquipHide
     std::atomic<bool> &flag_cascade_fix()
     {
         return s_cascade_fix;
+    }
+    std::atomic<bool> &flag_rt_shadow_fix()
+    {
+        return s_rt_shadow_fix;
     }
 
     std::atomic<bool> &shutdown_requested()

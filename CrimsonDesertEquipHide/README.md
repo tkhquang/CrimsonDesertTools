@@ -16,6 +16,7 @@
 - IndependentToggle mode: categories sharing a hotkey flip their own state individually, preserving mixed visible/hidden configurations
 - BaldFix: runtime hair-visibility fix when helmet/cloak/mask is hidden - no PAZ patching needed. Hair/beard may occasionally disappear; re-toggling the headgear (show then hide) restores it
 - GlidingFix: prevents hidden equipment from briefly flashing visible during state transitions (e.g. exiting gliding, cutscene transitions)
+- RaytracingShadowFix: excludes hidden equipment from character raytracing TLAS builds and syncs active LOD-0 RT counts so hidden shields, bows, and weapons do not cast phantom raytraced shadows when Raytracing is enabled
 - Hot-reload cleanup: visibility bytes restored on DLL unload
 - SEH-protected hook callback to prevent crashes if mod is outdated
 - Fully customizable settings via INI configuration
@@ -110,6 +111,8 @@ LogLevel = Info
 BaldFix = true
 ; Prevents hidden equipment from briefly flashing during state transitions
 GlidingFix = true
+; Excludes hidden equipment from raytracing shadows and RT occlusion when Raytracing is enabled
+RaytracingShadowFix = true
 ; When multiple categories share the same ToggleHotkey, this controls
 ; whether they toggle as a synchronized group (false, default) or each
 ; category flips its own state independently (true).
@@ -196,8 +199,9 @@ ToggleHotkey = V,Gamepad_LB+Gamepad_Y
 3. **Inline Hook** - When GlidingFix is enabled, a secondary hook on the PartAddShow function prevents hidden parts from briefly flashing visible during state transitions (e.g. exiting glide)
 4. **Armor Injection** - Armor parts have no vanilla visibility entries, so the mod injects new map entries via the game's own internal functions
 5. **BaldFix Hook** - Hooks the postfix rule evaluator and temporarily sets a priority bitmask override on equipped items per-call, making hair-hiding rules see them as inactive so hair stays visible. Only applies to the player context; NPCs are unaffected. Hair/beard may occasionally disappear; re-toggling the headgear (show then hide) restores it
-6. **Input Management** - DetourModKit's input system handles keyboard, mouse, and gamepad with modifier key combos
-7. **SEH Protection** - Hook callback is wrapped in structured exception handling (MSVC) to prevent crashes
+6. **RaytracingShadowFix Hooks** - Marks the character render proxy for rebuild on visibility/opacity transitions, excludes hidden `SkinnedMeshComponent` submeshes during RT TLAS assembly, and syncs active LOD-0 RT vertex and submesh counts after rebuild
+7. **Input Management** - DetourModKit's input system handles keyboard, mouse, and gamepad with modifier key combos
+8. **SEH Protection** - Hook callback is wrapped in structured exception handling (MSVC) to prevent crashes
 
 ## Troubleshooting
 

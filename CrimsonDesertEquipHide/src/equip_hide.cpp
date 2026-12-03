@@ -10,6 +10,7 @@
 #include "indexed_string_table.hpp"
 #include "input_handler.hpp"
 #include "player_detection.hpp"
+#include "rt_shadow_fix.hpp"
 #include "shared_state.hpp"
 #include "visibility_write.hpp"
 
@@ -101,6 +102,7 @@ namespace EquipHide
         general.bind<bool>("GlidingFix", "Gliding Fix", flag_gliding_fix(), true);
         general.bind<bool>("IndependentToggle", "Independent Toggle", flag_independent_toggle(), false);
         general.bind<bool>("CascadeFix", "Cascade Fix", flag_cascade_fix(), false);
+        general.bind<bool>("RaytracingShadowFix", "Raytracing Shadow Fix", flag_rt_shadow_fix(), true);
 
         // Advanced: rtti_dissect self-heal search radius (bytes, per side) for the manager->user_actor offset recovery
         // in CDCore. The default 0x200 leaves about ten times the margin of the largest drift to date. Raise it
@@ -783,6 +785,11 @@ namespace EquipHide
             }
         }
 
+        if (flag_rt_shadow_fix().load(std::memory_order_relaxed))
+            install_rt_shadow_fix(s_hooks);
+        else
+            logger.info("RaytracingShadowFix disabled in config");
+
         // load_config() bound the hotkeys, so the INI load already picked up their combo keys. Now bring the poll
         // engine live. The wheel backend is the loader's resident host when the dev loader supplied one, so a
         // user-bound mouse-wheel combo books its permanent keepalive against that module instead of this one and the
@@ -904,6 +911,7 @@ namespace EquipHide
         // restore and the DLL unmap.
         const auto pins_before = DMK::diagnostics::intentional_leak_count(DMK::diagnostics::LeakSubsystem::HookManager);
         s_hooks.clear();
+        reset_rt_shadow_fix_trampolines();
         const bool restored =
             DMK::diagnostics::intentional_leak_count(DMK::diagnostics::LeakSubsystem::HookManager) == pins_before;
         if (!restored)

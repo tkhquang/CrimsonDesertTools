@@ -123,6 +123,8 @@ namespace EquipHide
     std::atomic<bool> &flag_independent_toggle();
     /// Feature flag: the cascade fix suppresses the chest-driven visual equip cascade.
     std::atomic<bool> &flag_cascade_fix();
+    /// Feature flag: excludes hidden SkinnedMeshComponents from the raytracing TLAS and syncs RT submesh counts.
+    std::atomic<bool> &flag_rt_shadow_fix();
 
     /// Set once at shutdown so every background worker leaves its loop.
     std::atomic<bool> &shutdown_requested();
