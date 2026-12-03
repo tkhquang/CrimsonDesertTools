@@ -211,9 +211,9 @@ If you encounter issues:
 
 Common issues:
 
-- **Mod doesn't load** -- Ensure the files are in the correct location and ASI Loader is installed
-- **Toggle doesn't work** -- Check log file for AOB pattern errors
-- **Game crashes** -- Check log file for errors; try updating to the latest version
+- **Mod doesn't load** - Ensure the files are in the correct location and ASI Loader is installed
+- **Toggle doesn't work** - Check log file for AOB pattern errors
+- **Game crashes** - Check log file for errors; try updating to the latest version
 
 > [!IMPORTANT]
 > **Removing or disabling ASI mods.** Ultimate ASI Loader scans subdirectories recursively. Moving an `.asi` file into a subfolder (e.g. `plugins/backup/`) does **not** prevent it from loading. To fully disable an ASI mod, move it **outside the game's root directory entirely**, or rename the file extension (e.g. `.asi.bak`).
@@ -228,7 +228,7 @@ When a preset is **enabled** and contains parts, it takes **full control** of th
 
 - Only the preset's own hotkey controls its parts
 - Built-in category toggles (e.g., `V` for Shields/Helm/Mask) will **not** affect parts owned by an active preset
-- Parts can appear in both a built-in category and a preset -- the preset wins when enabled
+- Parts can appear in both a built-in category and a preset - the preset wins when enabled
 - Set `DefaultHidden = true` on a preset if you want its parts hidden on startup
 
 ```ini
@@ -289,9 +289,9 @@ The active character is detected by walking the live WorldSystem pointer chain t
 | **Stuttering or FPS drops** | Some users report performance issues in crowded areas. *Not reproducible on my end.* | Try a different ASI Loader DLL (e.g. `version.dll` instead of `winmm.dll`) |
 | **Flight cloak visual artifacts** | `CD_Cloak_Flight` variants cause artifacts and squished hair. Removed from defaults. | Re-add in INI at your own risk (see `[Cloak]` comment) |
 | **Chest/Legs flickering** | Hiding chest armor can cause pants/legs to flash during movement while the chest is hidden. | Set `CascadeFix = true` for best-effort flicker reduction while bare-chested (armor-to-armor swaps auto re-hide; equipping the chest from bare-chest can need a manual show-then-hide re-toggle). The fix covers the character you control. A bare-chested companion standing on screen can still flicker until you switch back to them. |
-| **Toggle delay** | Visibility changes can take 1-3 seconds | -- |
-| **Game updates** | Major updates may break the mod until a new version is released | -- |
-| **Steam only** | Only tested with the Steam version | -- |
+| **Toggle delay** | Visibility changes can take 1-3 seconds | - |
+| **Game updates** | Major updates may break the mod until a new version is released | - |
+| **Steam only** | Only tested with the Steam version | - |
 
 ## Changelog
 
@@ -301,8 +301,8 @@ See [CHANGELOG.md](CHANGELOG.md) for a detailed history of updates.
 
 This mod requires:
 
-- [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) by [**ThirteenAG**](https://github.com/ThirteenAG) -- `winmm.dll` recommended (see [Installation](#installation) for alternatives)
-- [DetourModKit](https://github.com/tkhquang/DetourModKit) -- A lightweight C++ toolkit for game modding
+- [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) by [**ThirteenAG**](https://github.com/ThirteenAG) - `winmm.dll` recommended (see [Installation](#installation) for alternatives)
+- [DetourModKit](https://github.com/tkhquang/DetourModKit) - A lightweight C++ toolkit for game modding
 
 ## Building from Source
 
@@ -340,12 +340,12 @@ The C++ sources follow a hard 120-column baseline and DetourModKit's coding conv
 
 ## Credits
 
-- [ThirteenAG](https://github.com/ThirteenAG) -- for the Ultimate ASI Loader
-- [cursey](https://github.com/cursey) -- for SafetyHook
-- [Brodie Thiesfield](https://github.com/brofield) -- for SimpleIni
-- [Frans 'Otis_Inf' Bouma](https://github.com/FransBouma) -- for v1.05.00 AOB shift diagnosis
-- [Rubsi](https://www.nexusmods.com/profile/Rubsi) -- for the weapon attachment fix
-- Pearl Abyss -- for Crimson Desert
+- [ThirteenAG](https://github.com/ThirteenAG) - for the Ultimate ASI Loader
+- [cursey](https://github.com/cursey) - for SafetyHook
+- [Brodie Thiesfield](https://github.com/brofield) - for SimpleIni
+- [Frans 'Otis_Inf' Bouma](https://github.com/FransBouma) - for v1.05.00 AOB shift diagnosis
+- [Rubsi](https://www.nexusmods.com/profile/Rubsi) - for the weapon attachment fix
+- Pearl Abyss - for Crimson Desert
 
 ## License
 
