@@ -110,8 +110,6 @@ LogLevel = Info
 BaldFix = true
 ; Prevents hidden equipment from briefly flashing during state transitions
 GlidingFix = true
-; Stops hidden equipment from casting ray-traced shadows when the game's ray tracing is on
-RaytracingShadowFix = true
 ; When categories sharing the same ToggleHotkey have different DefaultHidden
 ; values, set to true so each category flips its own state independently.
 IndependentToggle = false

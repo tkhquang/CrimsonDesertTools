@@ -92,9 +92,6 @@ namespace EquipHide
 
     void on_skinned_mesh_opacity_zero_edge(DMK::hook::MidContext &ctx) noexcept
     {
-        if (!flag_rt_shadow_fix().load(std::memory_order_relaxed))
-            return;
-
         // R14 holds the component and RAX the proxy the engine just loaded from it. Every ladder row pins both through
         // the `mov rax, [r14+d32]` ahead of the hooked store.
         const auto component = DMK::hook::gpr(ctx, DMK::hook::Gpr::R14);

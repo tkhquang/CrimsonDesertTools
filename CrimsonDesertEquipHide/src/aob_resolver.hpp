@@ -478,7 +478,7 @@ namespace EquipHide
      *          the alpha reaches zero or leaves zero, the engine sets the 0x40 and 0x80 update bits in the
      *          CharacterRenderProxy flag byte at +0xC9. Neither bit rebuilds the render data, and only that rebuild
      *          registers the proxy's meshes for ray tracing again, so a part hidden after the last rebuild keeps its
-     *          ray-traced shadow. The RaytracingShadowFix mid-hook sits on the first of the two stores.
+     *          ray-traced shadow. The ray-tracing refresh mid-hook sits on the first of the two stores.
      * @note Every row keeps two shapes literal. The `or byte [rax+0xC9], imm8` bytes pin the flag byte the hook writes.
      *       The `mov rax, [r14+d32]` ahead of the marker pins the register contract the hook reads: R14 holds the
      *       component and RAX the proxy loaded from it.
@@ -577,7 +577,7 @@ namespace EquipHide
         VisualEquipChange,
         /// BatchEquip function entry, which this mod calls VisualEquipSwap (code).
         VisualEquipSwap,
-        /// The mid-body opacity zero-edge flag store the RaytracingShadowFix mid-hook patches (code).
+        /// The mid-body opacity zero-edge flag store the ray-tracing refresh mid-hook patches (code).
         SkinnedMeshOpacityZeroEdge,
         /// Sentinel: the number of anchors in the registry table.
         Count
