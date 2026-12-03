@@ -472,6 +472,82 @@ namespace EquipHide
     };
 
     /**
+     * @brief The opacity zero-edge branch of the SkinnedMeshComponent property-change handler.
+     * @details The handler runs this branch only for the `_opacity` property. It converts the float to an 8-bit alpha
+     *          (`opacity * 255 + 0.5`, truncated) and compares it with the alpha the render instance last held. When
+     *          the alpha reaches zero or leaves zero, the engine sets the 0x40 and 0x80 update bits in the
+     *          CharacterRenderProxy flag byte at +0xC9. Neither bit rebuilds the render data, and only that rebuild
+     *          registers the proxy's meshes for ray tracing again, so a part hidden after the last rebuild keeps its
+     *          ray-traced shadow. The RaytracingShadowFix mid-hook sits on the first of the two stores.
+     * @note Every row keeps two shapes literal. The `or byte [rax+0xC9], imm8` bytes pin the flag byte the hook writes.
+     *       The `mov rax, [r14+d32]` ahead of the marker pins the register contract the hook reads: R14 holds the
+     *       component and RAX the proxy loaded from it.
+     * @note The handler has no RTTI-named class and no string literal that only it references, so every tier is a byte
+     *       row.
+     * @note A 3-tier ladder resolving the mid-hook instruction.
+     */
+    inline const Candidate SKINNED_MESH_OPACITY_ZERO_EDGE_CANDIDATES[] = {
+
+        // P1 - the alpha zero test through both flag stores. BL holds the previous 8-bit alpha and R13B the new one,
+        // so `sete` marks each as zero and the `cmp` / `je` pair skips the stores while the alpha stays on one side of
+        // zero. The branch past the stores sits in a `[2-6]` bounded gap.
+        //
+        // 84 DB                  test bl, bl
+        // 0F 94 C1               sete cl
+        // 45 84 ED               test r13b, r13b
+        // 0F 94 C0               sete al
+        // 3A C1                  cmp al, cl
+        // [2-6]                  je <rel8 or rel32>
+        // 49 8B 86 ?? ?? ?? ??   mov rax, [r14+d32]
+        // 80 88 C9 00 00 00 40   or byte [rax+0xC9], 0x40   <- result offset
+        // 49 8B 86 ?? ?? ?? ??   mov rax, [r14+d32]
+        // 80 88 C9 00 00 00 80   or byte [rax+0xC9], 0x80
+        Candidate::direct(
+            "SkinnedMeshOpacityZeroEdge_P1_AlphaZeroTestToFlagStores",
+            Pattern::literal(
+                "84 DB 0F 94 C1 45 84 ED 0F 94 C0 3A C1 [2-6] 49 8B 86 ?? ?? ?? ?? | 80 88 C9 00 00 00 40 49 8B 86 ?? "
+                "?? ?? ?? 80 88 C9 00 00 00 80"
+            )
+        ),
+
+        // P2 - both flag stores through the alpha pack that follows them, where the new alpha shifts into bits 24 to
+        // 31 of the render-instance word. It drops the zero test, so a different register choice for the two alphas
+        // does not take it down with P1, and its tail keeps it unique if the bare store pair gains a twin.
+        //
+        // 49 8B 86 ?? ?? ?? ??   mov rax, [r14+d32]
+        // 80 88 C9 00 00 00 40   or byte [rax+0xC9], 0x40   <- result offset
+        // 49 8B 86 ?? ?? ?? ??   mov rax, [r14+d32]
+        // 80 88 C9 00 00 00 80   or byte [rax+0xC9], 0x80
+        // 49 8B 86 ?? ?? ?? ??   mov rax, [r14+d32]
+        // 4C 8B 98 ?? ?? ?? ??   mov r11, [rax+d32]
+        // 4D 8B 13               mov r10, [r11]
+        // 4D 8B 42 ??            mov r8, [r10+d8]
+        // 41 C1 E5 18            shl r13d, 0x18
+        Candidate::direct(
+            "SkinnedMeshOpacityZeroEdge_P2_FlagStoresToAlphaPack",
+            Pattern::literal(
+                "49 8B 86 ?? ?? ?? ?? | 80 88 C9 00 00 00 40 49 8B 86 ?? ?? ?? ?? 80 88 C9 00 00 00 80 49 8B 86 ?? ?? "
+                "?? ?? 4C 8B 98 ?? ?? ?? ?? 4D 8B 13 4D 8B 42 ?? 41 C1 E5 18"
+            )
+        ),
+
+        // P3 - the flag store pair and the load after it alone, the minimum the hook needs. It survives a change to
+        // the code on either side of the stores, and it orders last because it carries the least context.
+        //
+        // 49 8B 86 ?? ?? ?? ??   mov rax, [r14+d32]
+        // 80 88 C9 00 00 00 40   or byte [rax+0xC9], 0x40   <- result offset
+        // 49 8B 86 ?? ?? ?? ??   mov rax, [r14+d32]
+        // 80 88 C9 00 00 00 80   or byte [rax+0xC9], 0x80
+        // 49 8B 86               mov rax, [r14+d32] (truncated)
+        Candidate::direct(
+            "SkinnedMeshOpacityZeroEdge_P3_FlagStorePair",
+            Pattern::literal(
+                "49 8B 86 ?? ?? ?? ?? | 80 88 C9 00 00 00 40 49 8B 86 ?? ?? ?? ?? 80 88 C9 00 00 00 80 49 8B 86"
+            )
+        ),
+    };
+
+    /**
      * @enum AnchorId
      * @brief Every address the mod resolves at startup. The enumerator order IS the registry table order.
      * @warning Index the results through these enumerators and never through a literal: inserting a row otherwise
@@ -501,6 +577,8 @@ namespace EquipHide
         VisualEquipChange,
         /// BatchEquip function entry, which this mod calls VisualEquipSwap (code).
         VisualEquipSwap,
+        /// The mid-body opacity zero-edge flag store the RaytracingShadowFix mid-hook patches (code).
+        SkinnedMeshOpacityZeroEdge,
         /// Sentinel: the number of anchors in the registry table.
         Count
     };

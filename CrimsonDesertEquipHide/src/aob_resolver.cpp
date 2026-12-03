@@ -216,6 +216,15 @@ namespace EquipHide
                 .require_validator = true,
                 .pages = Pages::Executable,
             },
+            {
+                .label = "SkinnedMeshOpacityZeroEdge",
+                .kind = AnchorKind::RipGlobal,
+                .site = SKINNED_MESH_OPACITY_ZERO_EDGE_CANDIDATES,
+                .validator = code_site,
+                .validator_context = &s_host_image,
+                .require_validator = true,
+                .pages = Pages::Executable,
+            },
         };
         static_assert(std::size(ANCHORS) == ANCHOR_COUNT, "ANCHORS must hold one entry per AnchorId.");
 

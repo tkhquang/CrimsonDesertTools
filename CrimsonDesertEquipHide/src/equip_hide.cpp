@@ -10,6 +10,7 @@
 #include "indexed_string_table.hpp"
 #include "input_handler.hpp"
 #include "player_detection.hpp"
+#include "rt_shadow_fix.hpp"
 #include "shared_state.hpp"
 #include "visibility_write.hpp"
 
@@ -101,6 +102,7 @@ namespace EquipHide
         general.bind<bool>("GlidingFix", "Gliding Fix", flag_gliding_fix(), true);
         general.bind<bool>("IndependentToggle", "Independent Toggle", flag_independent_toggle(), false);
         general.bind<bool>("CascadeFix", "Cascade Fix", flag_cascade_fix(), false);
+        general.bind<bool>("RaytracingShadowFix", "Raytracing Shadow Fix", flag_rt_shadow_fix(), true);
 
         // Advanced: rtti_dissect self-heal search radius (bytes, per side) for the manager->user_actor offset recovery
         // in CDCore. The default 0x200 leaves about ten times the margin of the largest drift to date. Raise it
@@ -781,6 +783,52 @@ namespace EquipHide
                         s_hooks.push(std::move(*hook));
                 }
             }
+        }
+
+        // Keeps a hidden protagonist part out of ray-traced shadows and occlusion when the game's ray tracing is on.
+        if (flag_rt_shadow_fix().load(std::memory_order_relaxed))
+        {
+            const auto zero_edge_addr = anchor_address(AnchorId::SkinnedMeshOpacityZeroEdge);
+            if (zero_edge_addr)
+            {
+                auto hook = DMK::hook::mid_at(
+                    DMK::hook::MidRequest{
+                        .name = "SkinnedMeshOpacityZeroEdge",
+                        .target = DMK::Address{zero_edge_addr},
+                    },
+                    &on_skinned_mesh_opacity_zero_edge
+                );
+                if (!hook)
+                {
+                    logger.warning(
+                        "SkinnedMeshOpacityZeroEdge hook failed: {} - raytracing shadow fix disabled",
+                        hook.error().message()
+                    );
+                }
+                else if (auto armed = hook->enable(); !armed)
+                {
+                    logger.warning(
+                        "SkinnedMeshOpacityZeroEdge hook could not be armed: {} - raytracing shadow fix disabled",
+                        armed.error().message()
+                    );
+                }
+                else
+                {
+                    s_hooks.push(std::move(*hook));
+                    logger.info(
+                        "SkinnedMeshOpacityZeroEdge mid hook installed at 0x{:X} - raytracing shadow fix active",
+                        zero_edge_addr
+                    );
+                }
+            }
+            else
+            {
+                logger.warning("SkinnedMeshOpacityZeroEdge AOB scan failed - raytracing shadow fix disabled");
+            }
+        }
+        else
+        {
+            logger.info("RaytracingShadowFix disabled in config");
         }
 
         // load_config() bound the hotkeys, so the INI load already picked up their combo keys. Now bring the poll
