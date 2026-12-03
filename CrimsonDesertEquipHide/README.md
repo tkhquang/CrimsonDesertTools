@@ -345,6 +345,7 @@ The C++ sources follow a hard 120-column baseline and DetourModKit's coding conv
 - [Brodie Thiesfield](https://github.com/brofield) - for SimpleIni
 - [Frans 'Otis_Inf' Bouma](https://github.com/FransBouma) - for v1.05.00 AOB shift diagnosis
 - [Rubsi](https://www.nexusmods.com/profile/Rubsi) - for the weapon attachment fix
+- [ratrider](https://www.nexusmods.com/profile/ratrider) - for the ray-traced shadow fix research
 - Pearl Abyss - for Crimson Desert
 
 ## License
