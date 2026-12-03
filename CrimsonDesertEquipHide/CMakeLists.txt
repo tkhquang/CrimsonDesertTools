@@ -49,6 +49,7 @@ set(COMMON_SOURCES
     src/bald_fix.cpp
     src/cascade_suppress.cpp
     src/gliding_fix.cpp
+    src/rt_shadow_fix.cpp
     src/background_threads.cpp
     src/input_handler.cpp
     src/categories.cpp

@@ -1,5 +1,3 @@
-## [Title for next release]
+## Hidden gear no longer casts ray-traced shadows
 
-- New feature
-- Bug fix
-- Improvement
+- Fixed hidden weapons, bows and shields still casting shadows when the game's ray tracing is on

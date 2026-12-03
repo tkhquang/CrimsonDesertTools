@@ -16,6 +16,7 @@
 - IndependentToggle mode: categories sharing a hotkey flip their own state individually, preserving mixed visible/hidden configurations
 - BaldFix: runtime hair-visibility fix when helmet/cloak/mask is hidden - no PAZ patching needed. Hair/beard may occasionally disappear; re-toggling the headgear (show then hide) restores it
 - GlidingFix: prevents hidden equipment from briefly flashing visible during state transitions (e.g. exiting gliding, cutscene transitions)
+- Ray-traced shadows: hidden equipment on Kliff, Damiane and Oongka no longer casts ray-traced shadows or occlusion when the game's ray tracing is on. NPCs are unaffected
 - Hot-reload cleanup: visibility bytes restored on DLL unload
 - SEH-protected hook callback to prevent crashes if mod is outdated
 - Fully customizable settings via INI configuration
@@ -196,8 +197,9 @@ ToggleHotkey = V,Gamepad_LB+Gamepad_Y
 3. **Inline Hook** - When GlidingFix is enabled, a secondary hook on the PartAddShow function prevents hidden parts from briefly flashing visible during state transitions (e.g. exiting glide)
 4. **Armor Injection** - Armor parts have no vanilla visibility entries, so the mod injects new map entries via the game's own internal functions
 5. **BaldFix Hook** - Hooks the postfix rule evaluator and temporarily sets a priority bitmask override on equipped items per-call, making hair-hiding rules see them as inactive so hair stays visible. Only applies to the player context; NPCs are unaffected. Hair/beard may occasionally disappear; re-toggling the headgear (show then hide) restores it
-6. **Input Management** - DetourModKit's input system handles keyboard, mouse, and gamepad with modifier key combos
-7. **SEH Protection** - Hook callback is wrapped in structured exception handling (MSVC) to prevent crashes
+6. **Ray Tracing Refresh Hook** - When a protagonist part's opacity reaches zero or leaves zero (hidden or shown), a mid-hook marks that character's render data for a rebuild. The engine's own rebuild then registers the meshes for ray tracing under their current visibility. Only Kliff, Damiane and Oongka are affected
+7. **Input Management** - DetourModKit's input system handles keyboard, mouse, and gamepad with modifier key combos
+8. **SEH Protection** - Hook callback is wrapped in structured exception handling (MSVC) to prevent crashes
 
 ## Troubleshooting
 

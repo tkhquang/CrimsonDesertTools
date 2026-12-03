@@ -10,6 +10,7 @@
 #include "indexed_string_table.hpp"
 #include "input_handler.hpp"
 #include "player_detection.hpp"
+#include "rt_shadow_fix.hpp"
 #include "shared_state.hpp"
 #include "visibility_write.hpp"
 
@@ -781,6 +782,45 @@ namespace EquipHide
                         s_hooks.push(std::move(*hook));
                 }
             }
+        }
+
+        // Keeps a hidden protagonist part out of ray-traced shadows and occlusion when the game's ray tracing is on.
+        const auto zero_edge_addr = anchor_address(AnchorId::SkinnedMeshOpacityZeroEdge);
+        if (zero_edge_addr)
+        {
+            auto hook = DMK::hook::mid_at(
+                DMK::hook::MidRequest{
+                    .name = "SkinnedMeshOpacityZeroEdge",
+                    .target = DMK::Address{zero_edge_addr},
+                },
+                &on_skinned_mesh_opacity_zero_edge
+            );
+            if (!hook)
+            {
+                logger.warning(
+                    "SkinnedMeshOpacityZeroEdge hook failed: {} - ray-tracing refresh disabled",
+                    hook.error().message()
+                );
+            }
+            else if (auto armed = hook->enable(); !armed)
+            {
+                logger.warning(
+                    "SkinnedMeshOpacityZeroEdge hook could not be armed: {} - ray-tracing refresh disabled",
+                    armed.error().message()
+                );
+            }
+            else
+            {
+                s_hooks.push(std::move(*hook));
+                logger.info(
+                    "SkinnedMeshOpacityZeroEdge mid hook installed at 0x{:X} - ray-tracing refresh active",
+                    zero_edge_addr
+                );
+            }
+        }
+        else
+        {
+            logger.warning("SkinnedMeshOpacityZeroEdge AOB scan failed - ray-tracing refresh disabled");
         }
 
         // load_config() bound the hotkeys, so the INI load already picked up their combo keys. Now bring the poll
