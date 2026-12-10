@@ -94,10 +94,6 @@ namespace Transmog::dye_record_inject
     // the socket-mesh override produces the same records and must agree with this file byte for byte. What stays
     // here is what only this file needs.
 
-    // One ARMOR_MOD record is 16 bytes, but the engine primitive only copies the first 13 (+0x00 through +0x0C) and
-    // leaves the rest of the stride untouched. An in-place overwrite must write the same span to match its semantics.
-    static constexpr std::size_t DYE_RECORD_COPY_SPAN = 13;
-
     // Channel index inside one record, and the sentinel used when the read fails. NO_CHANNEL is out of range for a
     // valid channel, so a failed read never matches the channel the loop is looking for.
     static constexpr std::uintptr_t RECORD_CHANNEL_OFFSET = 6;
@@ -110,9 +106,8 @@ namespace Transmog::dye_record_inject
     static constexpr std::uint32_t MAX_SCAN_RECORDS = 256;
     static constexpr std::uint32_t INVALID_COUNT = 0xFFFFFFFFu;
 
-    // Build a 16-byte ARMOR_MOD record. See ChannelState in the header for the offset map. The +13 = 0x04 marker on
-    // indices 0 and 3 mirrors what natural captures show. The engine accepts records without it, but matching the
-    // natural shape avoids any shape validation that is not yet mapped.
+    // Build a 16-byte ARMOR_MOD record. See ChannelState in the header for the offset map. The memset leaves the u16 at
+    // +0x0E at 0, the value every natural record carries.
     void build_dye_record(
         std::uint8_t *out,
         std::size_t channel_idx,
@@ -133,8 +128,6 @@ namespace Transmog::dye_record_inject
         out[9] = b;
         out[10] = 0xFF;
         out[11] = repair_byte;
-        if (channel_idx == 0 || channel_idx == 3)
-            out[13] = 0x04;
     }
 
     static std::int64_t __fastcall dye_copier_inline_detour(std::uintptr_t a1, std::uintptr_t a2) noexcept
@@ -269,10 +262,11 @@ namespace Transmog::dye_record_inject
                         continue;
                     // write_in_place never changes page protection: the dye vector is already writable engine
                     // data, so a target that is not writable is a sign the pointer is wrong, and failing closed
-                    // there is the correct outcome.
+                    // there is the correct outcome. The write covers the whole record, because the engine copies every
+                    // field up to the u16 at +0x0E (only the pad byte at +0x0D is dead).
                     replaced = DMK::memory::write_in_place(
                                    DMK::Address{rec_addr},
-                                   std::span{reinterpret_cast<const std::byte *>(record), DYE_RECORD_COPY_SPAN}
+                                   std::span{reinterpret_cast<const std::byte *>(record), DYE_RECORD_SIZE}
                     )
                                    .has_value();
                     break;

@@ -49,7 +49,9 @@ namespace Transmog::dye_record_inject
      *   +11      repair_byte     (0=pristine, 0x7F=max wear; the
      *                            engine still accepts 0xFF as a legacy "no override" sentinel and renders it as
      *                            pristine)
-     *   +13      0x04 for indices 0 and 3 (mirrors natural records)
+     *   +12      0x00
+     *   +13      padding, never copied by the engine
+     *   +14..+15 0x0000 in every natural record
      */
     struct ChannelState
     {

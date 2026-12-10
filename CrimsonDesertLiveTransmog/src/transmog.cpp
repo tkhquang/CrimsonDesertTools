@@ -93,9 +93,9 @@ namespace Transmog
         // Disable to render preset items on the controlled body regardless of the dropdown.
         general.bind<bool>("ApplyToSelectedCharacter", "Apply To Selected Character", flag_apply_to_editing(), true);
 
-        // Advanced: rtti_dissect self-heal search radius (bytes, per side) for the manager->user_actor offset recovery
+        // Advanced: self-heal search radius (bytes, per side) for the manager->user_actor offset recovery
         // in CDCore. The default 0x200 covers roughly ten times the worst drift seen so far. Raise it toward
-        // MAX_HEAL_WINDOW only if a game patch pushes the field further. Not for normal users.
+        // 0x1000 only if a game patch pushes the field further. Not for normal users.
         advanced.bind<int>("SelfHealWindow", "Self Heal Window", CDCore::heal_window_setting(), 0x200);
 
         // When true, always use the standalone transparent overlay window instead of the ReShade addon tab. Useful if
@@ -1062,7 +1062,7 @@ namespace Transmog
 
         // Helm-audio filter. It intervenes at the passive-skill REGISTRATION boundary, BEFORE the muffle tag enters
         // the character's skill registry, so no downstream Wwise / RTPC / Switch path ever observes it. The combined
-        // gates (audio-classifier call layout, RTTI chain walk to `pa::GameAudioEffectBuffData`, protagonist host)
+        // gates (audio-classifier call layout, class chain walk to `pa::GameAudioEffectBuffData`, protagonist host)
         // leave the other passive-skill effects of the same item intact and keep NPC voices muffled as in vanilla. See
         // helm_audio_filter.hpp for the full data-flow chain and the bypass-safety analysis.
         //

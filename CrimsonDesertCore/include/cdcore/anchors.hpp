@@ -59,7 +59,7 @@ namespace CDCore::anchors
      */
     inline const Candidate WORLD_SYSTEM_CANDIDATES[] = {
 
-        // P1 - the accessor body, at the site where it is inlined into its caller. There is no standalone getter
+        // P1 - the accessor body, at a site where it is inlined into its caller. There is no standalone getter
         // function to anchor on: a whole-function row is not available for this global, so do not go looking for one.
         // Per aob-signatures.md section 2.3, an anchor whose function is inlined has to move to the code that
         // survived, and this is that code.
@@ -67,11 +67,11 @@ namespace CDCore::anchors
         // Shape: load the global, walk `+0xD8` to the container, take `[+0x20]`, and branch on whether its count at
         // `+0x28` is zero - empty yields a null, otherwise the element at `[+0x20][+0x10]` - then virtual-call
         // `[rax+0x40]` on the result. The load plus the container walk alone is a common idiom with dozens of matches,
-        // so the window has to run through the empty-check branch and the vcall to be unique. Both branches sit in
-        // bounded gaps instead of literal opcodes: `[2-6]` admits the 2-byte `ja rel8` and the 6-byte `0F 87 rel32`
-        // form, `[2-5]` the 2-byte `jmp rel8` and the 5-byte `E9 rel32` form, so a compiler that widens either jump
-        // leaves this row standing. The fixed runs on both sides of each gap carry the selectivity; the gaps carry
-        // none.
+        // and more than one caller inlines the body through the vcall. The window therefore runs on into the code that
+        // consumes the returned flag. Every branch sits in a bounded gap instead of a literal opcode: `[2-6]` admits
+        // the 2-byte `Jcc rel8` and the 6-byte `0F 8x rel32` form, `[2-5]` the 2-byte `jmp rel8` and the 5-byte `E9
+        // rel32` form, so a compiler that widens a jump leaves this row standing. The fixed runs around each gap carry
+        // the selectivity. The gaps carry none.
         //
         // 48 8B 05 ?? ?? ?? ??   mov rax, [rip+d32]
         // 48 8B 88 D8 00 00 00   mov rcx, [rax+0xD8]
@@ -84,11 +84,14 @@ namespace CDCore::anchors
         // 48 8B 48 10            mov rcx, [rax+0x10]
         // 48 8B 01               mov rax, [rcx]
         // FF 50 40               call qword [rax+0x40]
+        // 84 C0                  test al, al
+        // [2-6]                  je <rel8 or rel32>
+        // C5 FA 10 87            vmovss xmm0, dword [rdi+d32]
         Candidate::rip_relative(
             "WorldSystem_P1_InlinedGetterThroughVCall",
             Pattern::literal(
                 "48 8B 05 ?? ?? ?? ?? 48 8B 88 D8 00 00 00 48 8B 41 20 83 78 28 00 [2-6] 33 C9 [2-5] 48 8B 40 20 "
-                "48 8B 48 10 48 8B 01 FF 50 40"
+                "48 8B 48 10 48 8B 01 FF 50 40 84 C0 [2-6] C5 FA 10 87"
             ),
             3,
             7

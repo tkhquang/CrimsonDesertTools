@@ -1,8 +1,10 @@
 #include "helm_audio_filter.hpp"
 
 #include "aob_resolver.hpp"
+#include "static_info_manager.hpp"
 
 #include <cdcore/controlled_char.hpp>
+#include <cdcore/field_heal.hpp>
 
 #include <DetourModKit.hpp>
 
@@ -24,18 +26,20 @@ namespace Transmog::helm_audio_filter
         // a3 a u16 tag pointer, a4 the level, a5..a12 carry per-call context (descriptors, scope, etc.). The function
         // body returns `a2` and zeroes `*a2` on its natural exit. The suppress path replicates exactly that tail, so
         // callers cannot distinguish a SUPPRESS from a no-op registration.
-        using PassiveSkillRegistrarFn = std::int32_t *(*)(std::int64_t,
-                                                          std::int32_t *,
-                                                          std::uint16_t *,
-                                                          std::int32_t,
-                                                          std::int64_t,
-                                                          std::int64_t,
-                                                          char,
-                                                          std::int32_t,
-                                                          std::int64_t,
-                                                          std::int64_t,
-                                                          char,
-                                                          std::int64_t);
+        using PassiveSkillRegistrarFn = std::int32_t *(*)(
+            std::int64_t,
+            std::int32_t *,
+            std::uint16_t *,
+            std::int32_t,
+            std::int64_t,
+            std::int64_t,
+            char,
+            std::int32_t,
+            std::int64_t,
+            std::int64_t,
+            char,
+            std::int64_t
+        );
 
         // Engine's skill row lookup, the SkillInfoManager instance of `def *lookup(Manager *, u32 index)`. It takes the
         // manager in rcx and the row index by value in edx (the registrar loads the low word of `*a3` into edx), and
@@ -51,17 +55,13 @@ namespace Transmog::helm_audio_filter
         constexpr std::ptrdiff_t SKILL_RECORD_LEVEL_TABLE_OFFSET = 0x30;
 
         PassiveSkillRegistrarFn g_trampoline = nullptr;
-        // Registrar entry, published by init() before the hook arms. The lookup scan reads the registrar's body.
-        std::uintptr_t g_registrar_entry = 0;
-        // Bound lazily on the first registrar invocation (see ensure_skill_lookup). Atomic because arbitrary equip
-        // threads publish and read it. Release/acquire gives a standards-clean happens-before, independent of which
-        // thread won the bind. The manager slot is stored before the lookup and read after it, so a reader that sees
-        // the lookup also sees the slot.
-        std::atomic<std::uintptr_t> g_skill_manager_slot{0};
-        std::atomic<SkillLookupFn> g_skill_lookup{nullptr};
+        // The SkillInfo manager slot and its lookup. init() publishes both before the hook arms, then they never
+        // change.
+        std::uintptr_t g_skill_manager_slot = 0;
+        SkillLookupFn g_skill_lookup = nullptr;
         // The value stored in the first qword of every `pa::GameAudioEffectBuffData` instance: i.e. the address of
-        // vfunc[0]. We compare buff_instance[0] against this value to determine class membership without RTTI walks.
-        // Resolved at init via AOB on the vtable header (RTTI metadata ptr + first few vfuncs).
+        // vfunc[0]. We compare buff_instance[0] against this value to determine class membership. Resolved at
+        // init through the GameAudioEffectVtable anchor.
         std::uintptr_t g_game_audio_effect_vtable = 0;
 
         // Engine player static - root of the chain that reaches the currently-controlled protagonist's Server CCOIA.
@@ -72,75 +72,15 @@ namespace Transmog::helm_audio_filter
 
         std::atomic<bool> g_init_done{false};
 
-        /// The SkillInfo manager slot and its lookup, as resolve_skill_lookup finds them in the registrar body.
-        struct SkillLookupSite
-        {
-            std::uintptr_t manager_slot = 0;
-            std::uintptr_t lookup = 0;
-        };
-
-        // Forward declaration. The definition sits at the bottom, next to the other scan logic.
-        [[nodiscard]] SkillLookupSite resolve_skill_lookup();
-
-        // Binds g_skill_lookup lazily on the first audio-classifier call. The bind is terminal.
-        //
-        // There is exactly one resolution path, and it must stay that way. The engine emits one byte-identical index
-        // lookup per pa::*InfoManager class, and each takes its manager in rcx, so neither a byte signature nor the
-        // lookup's own body can tell the SkillInfo instance apart. The registrar's body can: it loads the SkillInfo
-        // manager from its global and calls the right instance directly after. The scan below enumerates the manager
-        // loads in the registrar and keeps the one whose global holds a pa::SkillInfoManager, by RTTI class name, which
-        // survives relocation.
-        //
-        // Resolution is deferred out of init() on purpose. The RTTI check needs a live pa::SkillInfoManager, and that
-        // singleton does not exist when init() runs, because the mod resolves its anchors during the save-load window.
-        // The hooked registrar is a shared engine routine that also registers character built-in passives, so the
-        // first detour call cannot guarantee a live singleton either. The scan therefore repeats on every call until it
-        // binds. It runs on audio-classifier registrations, which happen on equip and spawn, never per frame.
-        //
-        // noexcept: callers are noexcept and run on equip threads. The try wrapper swallows a log or allocation throw.
-        // The compare-exchange publishes the pointer to acquire-loading readers regardless of whether logging throws
-        // afterwards, and it guarantees a single winner if two equip threads resolve at the same time. Both winners of
-        // a race resolve the same pair from the same image bytes, so the slot store is idempotent.
-        void ensure_skill_lookup() noexcept
-        {
-            if (g_skill_lookup.load(std::memory_order_acquire) != nullptr)
-                return; // already bound, terminal
-            try
-            {
-                const auto site = resolve_skill_lookup();
-                if (site.lookup == 0 || site.manager_slot == 0)
-                    return; // nothing resolved this call, retry on the next
-
-                g_skill_manager_slot.store(site.manager_slot, std::memory_order_relaxed);
-                SkillLookupFn expected = nullptr;
-                if (g_skill_lookup.compare_exchange_strong(
-                        expected,
-                        reinterpret_cast<SkillLookupFn>(site.lookup),
-                        std::memory_order_release,
-                        std::memory_order_relaxed
-                    ))
-                    DMK::log().info(
-                        "[helm-audio] skill lookup bound at 0x{:X} (SkillInfo manager slot 0x{:X})",
-                        site.lookup,
-                        site.manager_slot
-                    );
-            }
-            catch (...)
-            {
-            }
-        }
-
         // Chain from a pa::ServerChildOnlyInGameActor host to the CharacterAssets std::vector<std::string>:
         //
         //   host
         //     + 0x68 -> component table (64 packed pointer slots)
         //     + 0x40 -> slot[8] = pa::ServerCharacterControlActorComponent*
-        //     + 0x40 -> (struct, no RTTI vtable in image)
+        //     + 0x40 -> (struct, not polymorphic)
         //     + 0x38 -> CharacterAssets vector base
         //
-        // Slot[8] is the *Component, not a bare "...Actor": the "...Actor" type carries no RTTI in the image, so the
-        // real polymorphic class is the server analog of the client CharacterControlActorComponent reached at
-        // comp_table+0x40.
+        // Slot[8] is the server analog of the client CharacterControlActorComponent reached at comp_table+0x40.
         //
         // CharacterAssets is a packed array of MSVC-style std::string entries (0x40-byte stride). Slot content per
         // protagonist:
@@ -308,14 +248,11 @@ namespace Transmog::helm_audio_filter
         // Iteminfo dump cross-check: the muffle helms are those that equip skill 91000 or 91001.
         bool is_audio_muffle_class(std::uint16_t *a3) noexcept
         {
-            // Bind the lookup on first use. The bind retries while unbound. Until a bind holds, pass through.
-            ensure_skill_lookup();
-            const auto lookup = g_skill_lookup.load(std::memory_order_acquire);
+            const auto lookup = g_skill_lookup;
             if (lookup == nullptr || g_game_audio_effect_vtable == 0 || a3 == nullptr)
                 return false;
 
-            const auto manager_slot = g_skill_manager_slot.load(std::memory_order_relaxed);
-            const auto manager = DMK::memory::read<std::uintptr_t>(DMK::Address{manager_slot}).value_or(0);
+            const auto manager = DMK::memory::read<std::uintptr_t>(DMK::Address{g_skill_manager_slot}).value_or(0);
             const auto tag = DMK::memory::read<std::uint16_t>(DMK::Address{reinterpret_cast<std::uintptr_t>(a3)});
             if (!DMK::memory::is_plausible_ptr(DMK::Address{manager}) || !tag)
                 return false;
@@ -481,18 +418,12 @@ namespace Transmog::helm_audio_filter
         constexpr std::ptrdiff_t OFF_USER_ACTOR_TO_HOST = 0xD0;
 
         // Offset from pa::NwVirtualAsyncSession to pa::ServerUserActor, with runtime self-heal. The seed is only the
-        // last verified location. heal_server_user_actor re-resolves it against the live session object by RTTI, so a
-        // session re-layout self-corrects.
+        // last verified location. heal_server_user_actor re-resolves it against the live session object, so a session
+        // re-layout self-corrects.
         //
         // A stale offset here disables the Kliff fallback with no log evidence, because a fallback that never fires
         // and a fallback that is never needed both stay silent. The drift Warning below supplies that evidence.
         constexpr std::ptrdiff_t OFF_SERVER_USER_ACTOR_NOMINAL = 0x90;
-        constexpr std::string_view SERVER_USER_ACTOR_MANGLED = ".?AVServerUserActor@pa@@";
-
-        // Fallback search radius per side when the shared knob is unset. Matches the CDCore seed, so both self-heals
-        // sweep the same distance. A wider sweep raises the odds that a nearer same-typed decoy slot wins silently,
-        // which is the documented failure mode of a single-landmark heal.
-        constexpr int HEAL_WINDOW_DEFAULT = 0x200;
 
         std::atomic<std::ptrdiff_t> g_off_server_user_actor{OFF_SERVER_USER_ACTOR_NOMINAL};
         std::atomic<bool> g_server_user_actor_healed{false};
@@ -501,30 +432,33 @@ namespace Transmog::helm_audio_filter
         // Re-resolves session -> pa::ServerUserActor from the live object. Shares the `[Advanced] SelfHealWindow`
         // knob with CDCore's actor-chain heal, so there is one search-radius setting for the whole mod.
         //
-        // No retry cap: before a save is loaded the session object does not exist, so NoMatch is the expected steady
-        // state on the main menu and must not exhaust a budget that a real world-entry then needs. The nominal seed
-        // carries the meantime and the walk's own plausibility gate rejects a garbage dereference, so an unhealed
-        // state can never mis-walk.
+        // The field proves itself by what it reaches: the user actor's controlled host owns a protagonist's asset list.
+        // That list is not wired yet in the init-race window the Kliff fallback exists for, so a miss there is
+        // expected.
+        //
+        // No retry cap: a miss is also the steady state on the main menu and must not exhaust a budget that a real
+        // world-entry then needs. The nominal seed carries the meantime and the walk's own plausibility gate rejects a
+        // garbage dereference, so an unhealed state can never mis-walk.
         void heal_server_user_actor(std::uintptr_t session_base) noexcept
         {
             if (g_server_user_actor_healed.load(std::memory_order_acquire))
                 return;
 
-            const int configured = CDCore::heal_window_setting().load(std::memory_order_relaxed);
-            const auto requested = static_cast<std::size_t>(configured > 0 ? configured : HEAL_WINDOW_DEFAULT);
-            const auto window = requested > DMK::rtti::MAX_HEAL_WINDOW ? DMK::rtti::MAX_HEAL_WINDOW : requested;
-
-            // PointerToObject is the exact slot shape: the session holds a qword pointer to a single-COL
-            // pa::ServerUserActor, so no multiple-inheritance secondary base can win the match.
-            const DMK::rtti::Landmark lm{
-                .base = DMK::Address{session_base},
-                .nominal_offset = OFF_SERVER_USER_ACTOR_NOMINAL,
-                .window = window,
-                .expected_mangled = std::string{SERVER_USER_ACTOR_MANGLED},
-                .indirection = DMK::rtti::Indirection::PointerToObject,
-            };
-
-            const auto hit = DMK::rtti::heal_landmark(lm);
+            const auto hit = CDCore::find_field_offset(
+                OFF_SERVER_USER_ACTOR_NOMINAL,
+                CDCore::heal_window(),
+                [session_base](std::ptrdiff_t offset) noexcept
+                {
+                    const auto user_actor =
+                        DMK::memory::read<std::uintptr_t>(DMK::Address{session_base + offset}).value_or(0);
+                    if (!DMK::memory::is_plausible_ptr(DMK::Address{user_actor}))
+                        return false;
+                    const auto host =
+                        DMK::memory::read<std::uintptr_t>(DMK::Address{user_actor + OFF_USER_ACTOR_TO_HOST})
+                            .value_or(0);
+                    return classify_host_by_assets(host, nullptr, 0) != CDCore::ControlledCharacter::Unknown;
+                }
+            );
             if (!hit.has_value())
             {
                 // Keep the nominal seed and retry on the next walk. Report on a geometric schedule at DEBUG so a real
@@ -533,15 +467,14 @@ namespace Transmog::helm_audio_filter
                 if ((n & (n - 1)) == 0)
                     (void)DMK::log().try_log(
                         DMK::LogLevel::Debug,
-                        "[helm-audio] session->ServerUserActor unresolved after {} walk(s) ({}), using nominal {:#x}",
+                        "[helm-audio] session->ServerUserActor unresolved after {} walk(s), using nominal {:#x}",
                         n,
-                        hit.error().message(),
                         OFF_SERVER_USER_ACTOR_NOMINAL
                     );
                 return;
             }
 
-            const std::ptrdiff_t healed = hit->healed_offset;
+            const std::ptrdiff_t healed = *hit;
             const std::ptrdiff_t drift = healed - OFF_SERVER_USER_ACTOR_NOMINAL;
             // A walk that observes the latch must also observe the healed offset, so both stores release.
             g_off_server_user_actor.store(healed, std::memory_order_release);
@@ -570,7 +503,7 @@ namespace Transmog::helm_audio_filter
         //   *(session + g_off_server_user_actor)      -> pa::ServerUserActor
         //   *(user_actor + OFF_USER_ACTOR_TO_HOST)    -> controlled host
         //
-        // The walk splits at the session so the RTTI heal above re-resolves the session link on its own evidence. A
+        // The walk splits at the session so the heal above re-resolves the session link on its own evidence. A
         // stale offset yields an implausible pointer, which the screen below rejects, so an unhealed state returns 0
         // rather than a wrong host.
         std::uintptr_t resolve_controlled_host() noexcept
@@ -591,19 +524,18 @@ namespace Transmog::helm_audio_filter
 
             const auto user_actor =
                 DMK::memory::read<std::uintptr_t>(
-                    DMK::Address{session + static_cast<std::uintptr_t>(g_off_server_user_actor.load(
-                                               std::memory_order_acquire
-                                           ))}
+                    DMK::Address{
+                        session + static_cast<std::uintptr_t>(g_off_server_user_actor.load(std::memory_order_acquire))
+                    }
                 )
                     .value_or(0);
             if (!DMK::memory::is_plausible_ptr(DMK::Address{user_actor}))
                 return 0;
 
-            const auto host =
-                DMK::memory::read<std::uintptr_t>(
-                    DMK::Address{user_actor + static_cast<std::uintptr_t>(OFF_USER_ACTOR_TO_HOST)}
-                )
-                    .value_or(0);
+            const auto host = DMK::memory::read<std::uintptr_t>(
+                                  DMK::Address{user_actor + static_cast<std::uintptr_t>(OFF_USER_ACTOR_TO_HOST)}
+            )
+                                  .value_or(0);
             if (!DMK::memory::is_plausible_ptr(DMK::Address{host}))
                 return 0;
             return host;
@@ -665,7 +597,7 @@ namespace Transmog::helm_audio_filter
         //   (1) Structural: the args identify the audio-classifier code path (a7 == 0 AND a3 in the {tag, 0, lvl, 0}
         //       layout the equip dispatcher uses).
         //   (2) Class chain walk: the resolved skill's first per-level entry has class `pa::GameAudioEffectBuffData`.
-        //       This derives muffle-class membership from the engine's own RTTI without hardcoded tag tokens, so any
+        //       This derives muffle-class membership from the class vtable without hardcoded tag tokens, so any
         //       future tag backed by the same class is admitted automatically.
         //   (3) Actor protagonist gate: the actor's CharacterAssets vector contains one of the configured protagonist
         //       codenames (Kliff, Damiane, or Oongka). The gate matches by appearance string, so a non-controlled
@@ -800,62 +732,53 @@ namespace Transmog::helm_audio_filter
             return a2;
         }
 
-        // Resolves the SkillInfo manager slot and the engine's skill row lookup in a way meant to survive game updates
-        // rather than pinning them to one build's addresses.
-        //
-        // The engine emits one index lookup per pa::*InfoManager class from one shared template, and each instance
-        // takes its manager in rcx, so the lookup itself names no manager. The hooked registrar names it: it loads the
-        // SkillInfo manager from its global into rcx and calls the SkillInfo instance right after, to resolve the very
-        // tag it registers. This scan reads the registrar's body (SKILL_LOOKUP_REGISTRAR_WINDOW bytes from the entry)
-        // for every `mov rcx,[rip+disp32]`, keeps the load whose global holds an object of the MSVC RTTI class
-        // SKILL_INFO_MANAGER_RTTI_NAME, and takes the first `E8` call within SKILL_LOOKUP_CALL_WINDOW bytes after it.
-        // The class name is a source-level identity that outlives recompiles and address reshuffles.
-        //
-        // The inline hook rewrites only the registrar's first bytes, and the first manager load sits well past them,
-        // so the scan reads unpatched engine code whether or not the hook is armed.
-        [[nodiscard]] SkillLookupSite resolve_skill_lookup()
+        /// True when @p entry is an instance of the engine's static-info index lookup template.
+        [[nodiscard]] bool is_static_info_lookup(DMK::Address entry) noexcept
         {
-            auto &log = DMK::log();
+            // The bound check pins the manager's count field, so the pattern and the shared geometry must agree.
+            static_assert(static_info::COUNT_OFFSET == 0x20, "Update STATIC_INFO_LOOKUP_BOUND_CHECK_AOB as well.");
+            return DMK::scan::is_likely_function_prologue(entry) &&
+                   DMK::scan::unchecked::find_pattern(
+                       DMK::Region{entry, ::Transmog::STATIC_INFO_LOOKUP_HEAD_WINDOW},
+                       ::Transmog::STATIC_INFO_LOOKUP_BOUND_CHECK_AOB
+                   ) != nullptr;
+        }
 
-            const auto range = DMK::Region::host();
-            if (range.size == 0 || g_registrar_entry == 0)
-                return {};
+        /**
+         * @brief Resolve the SkillInfo manager slot and the engine's skill row lookup, and publish both.
+         * @param registrar Entry of the hooked passive-skill registrar.
+         * @return false when the registrar body holds no such pair.
+         * @details The engine emits one byte-identical index lookup per pa::*InfoManager class, and each takes its
+         *          manager in rcx, so the lookup itself names no manager. The registrar names it. It loads the
+         *          SkillInfo manager from its global into rcx and calls the lookup right after, to resolve the very tag
+         *          it registers. The scan takes the first such load and call pair in the body (SKILL_MANAGER_LOAD_AOB).
+         * @note Setup/control-plane only. It reads code only, so it needs no live manager and runs before the hook
+         *       patches the entry.
+         */
+        [[nodiscard]] bool resolve_skill_lookup(std::uintptr_t registrar)
+        {
+            const auto host = DMK::Region::host();
+            const auto end = registrar + ::Transmog::SKILL_LOOKUP_REGISTRAR_WINDOW;
 
-            // unchecked::find_pattern, not scan(): the window is one committed function inside the mapped PE image,
-            // and scan() walks the OS page map on every call, which is a cost its own note warns against paying in a
-            // loop. Page gating also buys nothing at this site: the query bytes live in this DLL's own .rdata, outside
-            // the scanned image, so a match can never be the query finding itself.
-            const auto *cur = reinterpret_cast<const std::byte *>(g_registrar_entry);
-            const auto *const end = cur + ::Transmog::SKILL_LOOKUP_REGISTRAR_WINDOW;
-            std::size_t loads = 0;
-
-            while (cur < end)
+            // unchecked::find_pattern, not scan(): each window is committed code inside the mapped PE image, and scan()
+            // walks the OS page map on every call, which a loop multiplies.
+            for (auto cursor = registrar; cursor < end;)
             {
                 const auto *const hit = DMK::scan::unchecked::find_pattern(
-                    DMK::Region{DMK::Address{cur}, static_cast<std::size_t>(end - cur)},
+                    DMK::Region{DMK::Address{cursor}, static_cast<std::size_t>(end - cursor)},
                     ::Transmog::SKILL_MANAGER_LOAD_AOB
                 );
                 if (hit == nullptr)
                     break;
-
-                ++loads;
                 const auto site = reinterpret_cast<std::uintptr_t>(hit);
-                cur = hit + 1;
+                cursor = site + 1;
 
-                // resolve_rip_relative adds the RIP base and the displacement, reads the disp32 under the fault guard,
-                // and rejects an implausible target before the host-image screen below.
                 const auto slot = DMK::scan::resolve_rip_relative(
                     DMK::Address{site},
                     static_cast<std::size_t>(::Transmog::SKILL_MANAGER_LOAD_DISP_OFFSET),
                     static_cast<std::size_t>(::Transmog::SKILL_MANAGER_LOAD_LENGTH)
                 );
-                // The pointer SLOT lives in the EXE image (.data/.bss). The manager object it points at is on the heap,
-                // and that object's vtable is back inside the image.
-                if (!slot || !range.contains(*slot))
-                    continue;
-                const auto manager = DMK::memory::read<std::uintptr_t>(*slot).value_or(0);
-                const auto vtbl = DMK::memory::read<std::uintptr_t>(DMK::Address{manager}).value_or(0);
-                if (!DMK::rtti::vtable_is_type(DMK::Address{vtbl}, ::Transmog::SKILL_INFO_MANAGER_RTTI_NAME))
+                if (!slot || !host.contains(*slot))
                     continue;
 
                 const auto load_end = site + static_cast<std::uintptr_t>(::Transmog::SKILL_MANAGER_LOAD_LENGTH);
@@ -864,39 +787,20 @@ namespace Transmog::helm_audio_filter
                     DMK::scan::PREFIX_CALL_REL32,
                     5
                 );
-                if (!lookup || !range.contains(*lookup) ||
-                    !DMK::scan::is_likely_function_prologue(DMK::Address{lookup->raw()}))
-                {
-                    // A load without its call is a layout change, not a transient state, so the bind retries on every
-                    // registration. Report it once rather than on each equip.
-                    static std::atomic<bool> s_call_miss_reported{false};
-                    if (!s_call_miss_reported.exchange(true, std::memory_order_relaxed))
-                        log.warning(
-                            "[helm-audio] SkillInfo manager load at 0x{:X} has no lookup call within {} bytes",
-                            site,
-                            ::Transmog::SKILL_LOOKUP_CALL_WINDOW
-                        );
-                    return {};
-                }
+                if (!lookup || !host.contains(*lookup) || !is_static_info_lookup(*lookup))
+                    continue;
 
-                log.info(
-                    "[helm-audio] skill lookup resolved via RTTI '{}': load at 0x{:X} (manager load #{} in the "
-                    "registrar), lookup 0x{:X}",
-                    ::Transmog::SKILL_INFO_MANAGER_RTTI_NAME,
-                    site,
-                    loads,
-                    lookup->raw()
+                g_skill_manager_slot = slot->raw();
+                g_skill_lookup = reinterpret_cast<SkillLookupFn>(lookup->raw());
+                DMK::log().info(
+                    "[helm-audio] skill lookup bound at 0x{:X} (SkillInfo manager slot 0x{:X}, loaded at 0x{:X})",
+                    lookup->raw(),
+                    slot->raw(),
+                    site
                 );
-                return {slot->raw(), lookup->raw()};
+                return true;
             }
-
-            // Expected while the SkillInfoManager singleton is still constructing. ensure_skill_lookup re-scans on
-            // later calls, so a missing hit here is a trace, not a warning.
-            log.trace(
-                "[helm-audio] RTTI scan: no SkillInfoManager load among {} manager loads in the registrar (will retry)",
-                loads
-            );
-            return {};
+            return false;
         }
     } // namespace
 
@@ -919,23 +823,23 @@ namespace Transmog::helm_audio_filter
             return false;
         }
 
-        // The engine's skill row lookup binds lazily on the first registrar detour invocation rather than here: its
-        // RTTI check needs the pa::SkillInfoManager singleton to be live, which this init pass cannot guarantee, but
-        // which skill registration (the hooked path) does guarantee. A resolve failure there only makes
-        // is_audio_muffle_class pass through, so it never blocks hook installation. See ensure_skill_lookup.
-        g_registrar_entry = target;
+        if (!resolve_skill_lookup(target))
+        {
+            log.warning(
+                "[helm-audio] the registrar at 0x{:X} holds no SkillInfo manager load followed by an index lookup; "
+                "feature disabled",
+                target
+            );
+            return false;
+        }
 
         // Resolve the pa::GameAudioEffectBuffData vtable. Each instance of that class stores its vtable base in its
-        // first qword, so the filter compares buff_instance[0] against g_game_audio_effect_vtable to identify muffle-class
-        // entries. The candidate cascade leads with a ResolveMode::RttiVtable tier (resolve by the patch-stable mangled
-        // name, which self-heals across the vtable relocations that move the byte ctor-LEA anchors), then falls back to
-        // those byte anchors. Both yield the same vtable base.
+        // first qword, so the filter compares buff_instance[0] against g_game_audio_effect_vtable to identify
+        // muffle-class entries.
         const auto vtable_addr = anchor_address(AnchorId::GameAudioEffectVtable);
         if (vtable_addr == 0)
         {
-            log.warning(
-                "[helm-audio] GameAudioEffectBuffData vtable resolve failed (RTTI name + AOB); feature disabled"
-            );
+            log.warning("[helm-audio] GameAudioEffectBuffData vtable AOB resolve failed; feature disabled");
             return false;
         }
         g_game_audio_effect_vtable = vtable_addr;
@@ -975,8 +879,7 @@ namespace Transmog::helm_audio_filter
         hooks.push(std::move(*hook));
 
         log.info(
-            "[helm-audio] inline-hook installed at 0x{:X} "
-            "(audio-vtable=0x{:X}, player-static=0x{:X}); skill lookup bound on first use",
+            "[helm-audio] inline-hook installed at 0x{:X} (audio-vtable=0x{:X}, player-static=0x{:X})",
             target,
             vtable_addr,
             g_player_static

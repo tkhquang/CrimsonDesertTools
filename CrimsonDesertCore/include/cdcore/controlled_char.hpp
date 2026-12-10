@@ -1,8 +1,6 @@
 #ifndef CDCORE_CONTROLLED_CHAR_HPP
 #define CDCORE_CONTROLLED_CHAR_HPP
 
-#include <DetourModKit/rtti.hpp>
-
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -44,8 +42,8 @@
 //   Unknown rather than as Damiane.
 //
 //   The appearance config is bound at actor spawn and does NOT change with outfit, animation, or save-load (only the
-//   heap addresses rotate). NPCs and follower humanoids do not carry an appearance config at this path, so classify
-//   returns Unknown for them.
+//   heap addresses rotate). An NPC or a follower humanoid carries another codename here, so classify returns Unknown
+//   for it.
 //
 // Init flow:
 //   From any thread, call current_controlled_character() etc. - the resolver walks the chain on every call
@@ -92,17 +90,21 @@ namespace CDCore
     } // namespace actor_chain_offsets
 
     /**
-     * @brief INI-tunable search radius (bytes, per side) for the rtti_dissect self-heal that recovers the
-     *        manager->user_actor offset after a patch shifts the struct layout.
-     * @details Returns the atomic a consumer binds with DMK::config::bind("Advanced", "SelfHealWindow", ...). The
-     *          heal reads it once per attempt (not a hot path) and clamps it to DMK::rtti::MAX_HEAL_WINDOW. A
-     *          non-positive value falls back to the built-in default. A wider window reaches a larger insertion before
-     *          the user_actor slot. This is a single independent landmark, but the manager references
-     *          pa::ClientUserActor exactly once (the next pointer to it is megabytes away), so the 0x200 default is
-     *          decoy-free across the whole heal range. Raise it via the INI only when a real patch shifts the field
-     *          further.
+     * @brief INI-tunable search radius (bytes, per side) for the self-heal that recovers the manager->user_actor offset
+     *        after a patch shifts the struct layout.
+     * @details Returns the atomic a consumer binds with DMK::config::bind("Advanced", "SelfHealWindow", ...). Read it
+     *          back through @ref heal_window, which applies the default and the limit. The heal accepts a field only
+     *          when it reaches the Kliff and the controlled CCOIA, so a wider window reaches a larger insertion
+     *          without picking up a decoy. Raise it via the INI only when a real patch shifts the field further than
+     *          the 0x200 default.
      */
     [[nodiscard]] std::atomic<int> &heal_window_setting() noexcept;
+
+    /**
+     * @brief The effective self-heal search radius in bytes: the setting above clamped to 0x1000, or the built-in
+     *        default when the setting is not positive.
+     */
+    [[nodiscard]] std::size_t heal_window() noexcept;
 
     /**
      * @brief Identifies one of the three controlled playable characters.
@@ -331,51 +333,17 @@ namespace CDCore
     void invalidate_controlled_character() noexcept;
 
     /**
-     * @brief Find a component instance inside a CCOIA component-pointer table by its MSVC RTTI mangled type-descriptor
-     *        name.
-     * @details Component slots in @p p1 are sparse and drift across early and late load (a class can sit at +0x40 in
-     *          steady state and +0x48 during cold load). A hardcoded slot offset is fragile, so this scanner
-     *          identifies the target through each non-null slot's vtable -> RTTICompleteObjectLocator ->
-     *          TypeDescriptor and an exact compare of the mangled name.
-     *
-     *          The vtable address of the first match is cached in the caller-supplied @p vtable_cache, so a later call
-     *          fast-paths on a single qword compare per slot. The cache lives for the process lifetime because the
-     *          vtables are image-resident. The caller declares one `std::atomic<std::uintptr_t>` static per component
-     *          class.
-     *
-     *          SEH-guarded. Returns 0 on a torn read, a missing class, or an invalid @p p1 / @p rtti_name.
-     *
-     * @param p1            Component-pointer table base
-     *                      (CCOIA + 0x68 typically).
-     * @param rtti_name      MSVC-mangled type-descriptor name, e.g.
-     *                      ".?AVClientCharacterControlActorComponent@pa@@".
-     * @param vtable_cache   Caller-owned cache, dedicated to one @p rtti_name. The generation-checked cache drops its
-     *                      snapshot when the image generation changes, so a dev-build module reload cannot serve a
-     *                      stale vtable from the previous generation.
-     * @returns Slot pointer (the component instance) or 0.
-     */
-    [[nodiscard]] std::uintptr_t find_component_in_table(
-        std::uintptr_t p1,
-        std::string_view rtti_name,
-        DetourModKit::rtti::PointerTableCache &vtable_cache
-    ) noexcept;
-
-    /**
-     * @brief Locate a component on the actor whose ClientEquipSlotActorComponent is @p equip_slot.
-     * @details Walks the equip-slot's CCOIA back-pointer and the CCOIA's component-pointer table internally, then
-     *          RTTI-matches @p rtti_name. Encapsulates the a1->CCOIA->p1 chain offsets inside CDCore so
-     *          callers carry no engine offsets. SEH-guarded end-to-end. A readiness probe uses it to
-     *          inspect a specific sibling component of any protagonist, not only the controlled
-     *          character.
+     * @brief Locate the character-control component of the actor whose ClientEquipSlotActorComponent is @p equip_slot.
+     * @details Walks the equip-slot's CCOIA back-pointer and the CCOIA's component-pointer table internally, so a
+     *          caller carries no engine offsets. The component's table slot drifts between early and late load, so the
+     *          class vtable identifies it. The first component that owns an appearance-config path proves that vtable.
+     *          The same match then works for any actor, including one whose path is not wired yet. Fault-guarded end to
+     *          end. A readiness probe uses it to inspect any protagonist, not only the controlled character.
      * @param equip_slot ClientEquipSlotActorComponent pointer (the same a1 the SlotPopulator pipeline carries).
-     * @param rtti_name  MSVC-mangled type-descriptor name.
-     * @param vtable_cache Caller-owned cache slot per rtti_name.
+     * @return The component instance, or 0 on a torn read, a missing component, or a class no live actor has proven
+     *         yet.
      */
-    [[nodiscard]] std::uintptr_t find_component_for_equipslot(
-        std::uintptr_t equip_slot,
-        std::string_view rtti_name,
-        DetourModKit::rtti::PointerTableCache &vtable_cache
-    ) noexcept;
+    [[nodiscard]] std::uintptr_t char_control_component_for_equipslot(std::uintptr_t equip_slot) noexcept;
 
 } // namespace CDCore
 

@@ -241,7 +241,7 @@ namespace EquipHide
          *          atom rarity, byte entropy, and expected ambiguity. It touches no process memory and never gates
          *          resolution, so it runs before the sweep and only reports. Its value is on patch day: a ladder that
          *          stops resolving is usually one whose rungs were already weakly selective, and this says which,
-         *          without a disassembler. An RTTI candidate carries no byte pattern, so the walk skips it.
+         *          without a disassembler.
          */
         void report_signature_health(std::span<const Anchor> anchor_table)
         {
