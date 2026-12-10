@@ -103,9 +103,9 @@ namespace EquipHide
         general.bind<bool>("IndependentToggle", "Independent Toggle", flag_independent_toggle(), false);
         general.bind<bool>("CascadeFix", "Cascade Fix", flag_cascade_fix(), false);
 
-        // Advanced: rtti_dissect self-heal search radius (bytes, per side) for the manager->user_actor offset recovery
+        // Advanced: self-heal search radius (bytes, per side) for the manager->user_actor offset recovery
         // in CDCore. The default 0x200 leaves about ten times the margin of the largest drift to date. Raise it
-        // toward MAX_HEAL_WINDOW only if a game patch shifts the field further. Not for normal users.
+        // toward 0x1000 only if a game patch shifts the field further. Not for normal users.
         advanced.bind<int>("SelfHealWindow", "Self Heal Window", CDCore::heal_window_setting(), 0x200);
 
         // Protagonist codename overrides for CDCore's appearance-config classifier. Each codename is a substring search

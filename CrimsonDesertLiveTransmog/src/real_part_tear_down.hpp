@@ -72,7 +72,7 @@ namespace Transmog::real_part_tear_down
      *          `[1, MAX_PLAUSIBLE_ENTRIES]`.
      *
      *          Stage 2, engine readiness. Locates the `pa::ClientCharacterControlActorComponent` (CCC) for this actor
-     *          through RTTI, so component slot drift in the CCOIA component table does not affect the probe, then
+     *          by class, so component slot drift in the CCOIA component table does not affect the probe, then
      *          checks that the sub-handler pointer at `CCC + 0x130` is non-null. That is precisely the field
      *          `SafeTearDown` dereferences as `v15 = *(v7 + 304)` and unconditionally re-dereferences as `*v15`. The
      *          field is null during cold-load and holds a heap-allocated sub-object pointer at the moment

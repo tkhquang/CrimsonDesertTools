@@ -33,7 +33,7 @@
  *     catalog, so its value is content and moves with a content patch. A check on it rejects every dispatcher call
  *     while the hook stays installed and every anchor still resolves, which leaves no log line to mark the loss.
  *
- * Muffle-class identification (chain walk via engine RTTI):
+ * Muffle-class identification (chain walk to the class vtable):
  *
  *   record       = skill_lookup(manager, *a3)         // engine SkillInfo row lookup
  *   level_table  = *(record + 0x30)                   // per-level table
@@ -103,15 +103,14 @@ namespace Transmog::helm_audio_filter
     /**
      * @brief Resolve dependencies and install the passive-skill registrar inline hook.
      *
-     * Idempotent. Resolves three signatures here and defers a fourth:
+     * Idempotent. Resolves four things:
      *   1. the per-tag passive-skill registrar entry (see `helm_audio_registrar()`)
      *   2. `pa::GameAudioEffectBuffData` vtable, the class marker for muffle-class identification (see
      *      `game_audio_effect_vtable()`)
      *   3. engine player static, the root of the Kliff init-race fallback chain (see `player_static()`). On
      *      AOB failure the hook still installs. Only the first-frame Kliff fallback goes dark.
-     *   4. the engine skill lookup for the chain walk (see `SKILL_MANAGER_LOAD_AOB`, read off the registrar body and
-     *      picked by RTTI class name). This one binds lazily on the first registrar call, because its scan needs a
-     *      live pa::SkillInfoManager.
+     *   4. the engine skill lookup and its manager slot for the chain walk (see `SKILL_MANAGER_LOAD_AOB`, read off the
+     *      registrar body)
      *
      * On any required AOB or hook install failure, logs a warning and leaves the feature disabled. The rest of LT
      * continues to load.

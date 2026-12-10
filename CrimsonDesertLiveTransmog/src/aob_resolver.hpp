@@ -4,11 +4,12 @@
 // LiveTransmog-local AOB candidate ladders plus the declarative anchor registry for the mod.
 //
 // The roles both mods share live in cdcore/anchors.hpp. Only the LiveTransmog-only roles are declared here. Every
-// table, shared or local, enters the registry below as the `site` of an AnchorKind::RipGlobal entry, and the three
-// RTTI witnesses (a class vtable whose slot holds a hooked function) enter it as the `mangled` name of an
-// AnchorKind::VtableIdentity entry. resolve_all_anchors() resolves the whole table in one parallel pass at startup,
-// then corroborates each witnessed ladder against its vtable slot. anchor_address() then hands each resolved
-// address, or 0 on a miss, to the call sites.
+// table, shared or local, enters the registry below as the `site` of an AnchorKind::RipGlobal entry.
+// resolve_all_anchors() resolves the whole table in one parallel pass at startup. anchor_address() then hands each
+// resolved address, or 0 on a miss, to the call sites.
+//
+// The engine image carries no RTTI for its own gameplay classes, so no role here can resolve by class name. Every one
+// needs a byte ladder (or a string xref).
 //
 // Naming convention (unified across both mods):
 //   <RoleName>_P<N>_<AnchorDescriptor>
@@ -459,7 +460,11 @@ namespace Transmog
      *     +0x18  48 83 EC ??                 sub rsp,imm8
      *     +0x1C  4C 8B E2 4C 8B E9 33 FF     <- P2 anchors here, so -0x1C
      *     +0x24  89 7D ??
-     *     +0x27  41 BE FF FF FF FF           <- P3 anchors here, so -0x27
+     *     +0x27  BE FF FF FF FF              <- P3 anchors here, so -0x27
+     *
+     * The compiler owns which register holds the -1 sentinel, and an extended register adds a REX prefix to both
+     * sentinel instructions. P2 spans both with a bounded gap, so it survives a rotation. P3 pins the register, so
+     * re-cut it when the register rotates.
      *
      * @warning A Direct-mode walk-back is exactly as build-specific as the pattern bytes are, and nothing in the
      *          resolver validates it. That is why every walk-back below is spelled out with the byte lengths that
@@ -496,32 +501,35 @@ namespace Transmog
             )
         ),
 
-        // P2 - post-alloca anchor: register shuffle + the mov-edi-to-stack + mov r14d, -1 sentinel +
-        // movzx eax, r14w. Offset -0x1C backs up to function start.
+        // P2 - post-alloca anchor: register shuffle + the mov-edi-to-stack, then the sentinel store and the 0xFFFF
+        // seed. The `[8-10]` gap spans the sentinel load and its 16-bit copy, 8 bytes with a legacy register and 10
+        // with an extended one. Offset -0x1C backs up to function start.
 
-        // 4C 8B E2            mov r12, rdx
-        // 4C 8B E9            mov r13, rcx
-        // 33 FF               xor edi, edi
-        // 89 7D ??            mov [rbp-d8], edi
-        // 41 BE FF FF FF FF   mov r14d, -1
-        // 41 0F B7 C6         movzx eax, r14w
+        // 4C 8B E2         mov r12, rdx
+        // 4C 8B E9         mov r13, rcx
+        // 33 FF            xor edi, edi
+        // 89 7D ??         mov [rbp-d8], edi
+        // [8-10]           mov reg32, -1 ; movzx eax, reg16
+        // 66 89 45 ??      mov [rbp+d8], ax
+        // BB FF FF 00 00   mov ebx, 0xFFFF
         Candidate::direct(
             "SlotPopulator_P2_PostAlloca",
-            Pattern::literal("4C 8B E2 4C 8B E9 33 FF 89 7D ?? 41 BE FF FF FF FF 41 0F B7 C6"),
+            Pattern::literal("4C 8B E2 4C 8B E9 33 FF 89 7D ?? [8-10] 66 89 45 ?? BB FF FF 00 00"),
             -0x1c
         ),
 
-        // P3 - deeper anchor on the mov r14d,-1 sentinel + the inline mov [rbp+X],ax ; mov ebx,0FFFFh follow-up.
+        // P3 - deeper anchor on the mov esi,-1 sentinel + the inline mov [rbp+X],ax ; mov ebx,0FFFFh follow-up.
         // Skips the register shuffle entirely and pins the post-init block. The row wildcards the frame slot that
         // receives the sentinel, because the compiler assigns that local. Offset -0x27 backs up to function start.
 
-        // 41 BE FF FF FF FF   mov r14d, -1
-        // 41 0F B7 C6         movzx eax, r14w
-        // 66 89 45 ??         mov [rbp+d8], ax
-        // BB FF FF 00 00      mov ebx, 0xFFFF
+        // BE FF FF FF FF   mov esi, -1
+        // 0F B7 C6         movzx eax, si
+        // 66 89 45 ??      mov [rbp+d8], ax
+        // BB FF FF 00 00   mov ebx, 0xFFFF
+        // 66 39 1A         cmp [rdx], bx
         Candidate::direct(
             "SlotPopulator_P3_SentinelInit",
-            Pattern::literal("41 BE FF FF FF FF 41 0F B7 C6 66 89 45 ?? BB FF FF 00 00"),
+            Pattern::literal("BE FF FF FF FF 0F B7 C6 66 89 45 ?? BB FF FF 00 00 66 39 1A"),
             -0x27
         ),
     };
@@ -552,69 +560,66 @@ namespace Transmog
     inline const Candidate STRING_INFO_REGISTRY_CANDIDATES[] = {
         // P1 - caller that loads a `+0x828` field and null-checks it before the registry load. That field read is
         // the caller-specific part and carries the whole uniqueness budget. The bucket-probe tail after the load
-        // (`cmp dword [reg+0x4C],0` / `mov r8d,[reg+0x48]` / `mov ecx,[rcx+0x18]`) confirms it is a registry access
-        // and not an unrelated global. Both short branches sit in `[2-6]` bounded gaps, so a rel8-to-rel32 widening
-        // of either keeps the row alive; the resolver adds the first gap's width before it applies the `|` marker,
-        // so the marker still lands on the load.
+        // (`cmp dword [reg+live],0` / `mov r8d,[reg+buckets]` / `mov ecx,[rcx+0x18]`) confirms it is a registry access
+        // and not an unrelated global. The row wildcards both hash-table displacements, because that table sits behind
+        // the shared manager base and moves whenever the base changes size. Both short branches sit in `[2-6]` bounded
+        // gaps, so a rel8-to-rel32 widening of either keeps the row alive; the resolver adds the first gap's width
+        // before it applies the `|` marker, so the marker still lands on the load.
 
         // 48 8B BA 28 08 00 00   mov rdi, [rdx+0x828]
         // 48 85 FF               test rdi, rdi
         // [2-6]                  je <rel8 or rel32>
         // 4C 8B 15 ?? ?? ?? ??   mov r10, [rip+d32]   <- result offset
-        // 41 83 7A 4C 00         cmp dword [r10+0x4C], 0x0
+        // 41 83 7A ?? 00         cmp dword [r10+d8], 0x0   ; live-entry count
         // [2-6]                  je <rel8 or rel32>
-        // 45 8B 42 48            mov r8d, [r10+0x48]
+        // 45 8B 42 ??            mov r8d, [r10+d8]         ; bucket count
         // 8B 49 18               mov ecx, [rcx+0x18]
         Candidate::rip_relative(
             "StringInfoRegistry_P1_Field828GuardedLoad",
             Pattern::literal(
-                "48 8B BA 28 08 00 00 48 85 FF [2-6] | 4C 8B 15 ?? ?? ?? ?? 41 83 7A 4C 00 [2-6] 45 8B 42 48 8B 49 18"
+                "48 8B BA 28 08 00 00 48 85 FF [2-6] | 4C 8B 15 ?? ?? ?? ?? 41 83 7A ?? 00 [2-6] 45 8B 42 ?? 8B 49 18"
             ),
             3,
             7
         ),
 
-        // P2 - interleaved call site. The compiler schedules a `mov [rdi+0xD8],cx` field store and the 0xFFFF
-        // sentinel seed around the registry load, so this window is built entirely from game-owned displacements:
-        // the two struct fields (0xD8, 0xDC) and the source field (+0x38) carry the whole uniqueness budget. The
-        // load destination and the field-store base are compiler-owned and have to be re-cut when they move.
+        // P2 - interleaved call site. The compiler schedules a `mov [rdi+0xD8],cx` field store around the registry
+        // load, so this window is built entirely from game-owned displacements: the two struct fields (0xD8, 0xDC) and
+        // the source field (+0x38) carry the whole uniqueness budget. The row wildcards the load destination and the
+        // source base register, which are compiler-owned. The field-store base is compiler-owned too and has to be
+        // re-cut when it moves.
 
-        // 48 8B 2D ?? ?? ?? ??   mov rbp, [rip+d32]
+        // 48 8B ?? ?? ?? ?? ??   mov reg, [rip+d32]
         // 45 33 C0               xor r8d, r8d
-        // 41 BE FF FF 00 00      mov r14d, 0xFFFF
         // 0F B7 08               movzx ecx, word [rax]
         // 66 89 8F D8 00 00 00   mov [rdi+0xD8], cx
-        // 8B 46 38               mov eax, [rsi+0x38]
+        // 8B ?? 38               mov eax, [reg+0x38]
         // 89 87 DC 00 00 00      mov [rdi+0xDC], eax
         Candidate::rip_relative(
             "StringInfoRegistry_P2_InterleavedFieldStore",
-            Pattern::literal(
-                "48 8B 2D ?? ?? ?? ?? 45 33 C0 41 BE FF FF 00 00 0F B7 08 66 89 8F D8 00 00 00 8B 46 38 "
-                "89 87 DC 00 00 00"
-            ),
+            Pattern::literal("48 8B ?? ?? ?? ?? ?? 45 33 C0 0F B7 08 66 89 8F D8 00 00 00 8B ?? 38 89 87 DC 00 00 00"),
             3,
             7
         ),
 
         // P3 - a third call site, in a caller neither P1 nor P2 touches, so a rewrite of one caller cannot take the
-        // whole cascade down. Shape: test a count register, branch out when it is zero, then load the registry and
-        // run the same bucket probe. Both branches sit in `[2-6]` bounded gaps: the count branch is the 6-byte rel32
-        // form today and the probe branch the 2-byte rel8 form, and either may flip on a recompile without taking
-        // the row down. The compiler schedules an unrelated word store between the bucket-count load and its test,
-        // so a `[0-6]` gap spans it. The row stops before the probe's remaining conditional jumps.
+        // whole cascade down. Shape: load a name-hash field, branch out when it is zero, then load the registry and run
+        // the same bucket probe. Every branch sits in a `[2-6]` bounded gap, so a rel8 and a rel32 form both match. The
+        // row wildcards both hash-table displacements for the reason P1 states.
 
-        // 45 85 FF               test r15d, r15d
-        // [2-6]                  je <rel32 or rel8>
-        // 48 8B 1D ?? ?? ?? ??   mov rbx, [rip+d32]   <- result offset
-        // 44 8B 63 4C            mov r12d, [rbx+0x4C]
-        // [0-6]                  mov [rbp+d8], r13w, when scheduled here
-        // 45 85 E4               test r12d, r12d
-        // [2-6]                  je <rel8 or rel32>
-        // 8B 4B 48               mov ecx, [rbx+0x48]
+        // 41 8B 4C 24 74         mov ecx, [r12+0x74]
         // 85 C9                  test ecx, ecx
+        // [2-6]                  je <rel32 or rel8>
+        // 4C 8B 1D ?? ?? ?? ??   mov r11, [rip+d32]        <- result offset
+        // 41 83 7B ?? 00         cmp dword [r11+d8], 0x0   ; live-entry count
+        // [2-6]                  je <rel8 or rel32>
+        // 45 8B 43 ??            mov r8d, [r11+d8]         ; bucket count
+        // 45 85 C0               test r8d, r8d
         Candidate::rip_relative(
-            "StringInfoRegistry_P3_CountGuardedLoad",
-            Pattern::literal("45 85 FF [2-6] | 48 8B 1D ?? ?? ?? ?? 44 8B 63 4C [0-6] 45 85 E4 [2-6] 8B 4B 48 85 C9"),
+            "StringInfoRegistry_P3_HashFieldGuardedLoad",
+            Pattern::literal(
+                "41 8B 4C 24 74 85 C9 [2-6] | 4C 8B 1D ?? ?? ?? ?? 41 83 7B ?? 00 [2-6] 45 8B 43 ?? 45 85 C0"
+            ),
             3,
             7
         ),
@@ -1641,15 +1646,15 @@ namespace Transmog
             -0x41
         ),
 
-        // P3 - tail of the byte-by-byte copy + post-write count++ + ret. The trailing field transfers from
-        // `[rdi+0xB]` and `[rdi+0xC]`, followed by `inc dword [rbx+8]` (count++) and the standard `pop rdi ; ret`
-        // epilogue, are unique to this exact function shape. One match module-wide. Walk-back -0x75 to function
-        // start. The `FF 43 08` count increment proves the dst is a vector with a count field at +8.
+        // P3 - tail of the byte-by-byte copy + post-write count++ + ret. The trailing field transfers from `[rdi+0xC]`
+        // and the u16 at `[rdi+0xE]`, followed by `inc dword [rbx+8]` (count++) and the standard `pop rdi ; ret`
+        // epilogue, are unique to this exact function shape. One match module-wide. Walk-back -0x7C to function start.
+        // The `FF 43 08` count increment proves the dst is a vector with a count field at +8.
 
-        // 0F B6 47 0B      movzx eax, byte [rdi+0xB]
-        // 88 ?? 0B         mov byte [reg+0xB], reg
         // 0F B6 47 0C      movzx eax, byte [rdi+0xC]
         // 88 ?? 0C         mov byte [reg+0xC], reg
+        // 0F B7 47 0E      movzx eax, word [rdi+0xE]
+        // 66 89 ?? 0E      mov word [reg+0xE], reg
         // FF 43 08         inc [rbx+0x8]
         // 48 8B 5C 24 30   mov rbx, [rsp+0x30]
         // 48 83 C4 20      add rsp, 0x20
@@ -1657,8 +1662,8 @@ namespace Transmog
         // C3               ret
         Candidate::direct(
             "DyeCopy_P3_TailCountInc",
-            Pattern::literal("0F B6 47 0B 88 ?? 0B 0F B6 47 0C 88 ?? 0C FF 43 08 48 8B 5C 24 30 48 83 C4 20 5F C3"),
-            -0x75
+            Pattern::literal("0F B6 47 0C 88 ?? 0C 0F B7 47 0E 66 89 ?? 0E FF 43 08 48 8B 5C 24 30 48 83 C4 20 5F C3"),
+            -0x7c
         ),
     };
 
@@ -1783,10 +1788,9 @@ namespace Transmog
      * @warning That leaves the preceding function as the only discriminator, so both rows cross inter-function
      *          padding, which aob-signatures.md normally forbids. P1 keeps the padding LITERAL. P2 spans it with a
      *          bounded gap, so a linker that rebalances the padding retires P1 only. If the preceding function's tail
-     *          changes, both rows miss and the RTTI witness takes over: HOST_SCOPE_VFUNC1_BIND_TYPE names a class
-     *          whose vtable holds this thunk at HOST_SCOPE_VFUNC1_SLOT, the registry resolves that vtable by mangled
-     *          name, and resolve_all_anchors() corroborates the ladder against the slot and adopts the slot when the
-     *          ladder misses. No row may silently resolve to a neighboring function.
+     *          changes, both rows miss and the hook stays off. No row may silently resolve to a neighboring function.
+     *          To re-derive the entry, read slot 66 of the vtable that holds HostScopeVfunc2 at slot 35 to get a
+     *          clone, then take the clone whose own vtable the most constructors store.
      */
     inline const Candidate HOST_SCOPE_VFUNC1_CANDIDATES[] = {
         // P1 - preceding-function tail (a two-arm indirect-dispatch epilogue ending in `jmp rax`), then six bytes of
@@ -1846,20 +1850,6 @@ namespace Transmog
             )
         ),
     };
-
-    /**
-     * @brief RTTI witness for HostScopeVfunc1: a class whose vtable holds the thunk, and the slot that holds it.
-     * @details The thunk is the identical-COMDAT-folded body every `VectorReflectPropertyBind<T, ReflectObject*, 1>`
-     *          instantiation shares, so any of those classes names it. The witness class is a gameplay component the
-     *          engine cannot drop without a redesign. A slot index moves only when a virtual is added or removed
-     *          ahead of it in that template's interface, a rarer event than a prologue reshape, so the slot
-     *          corroborates the byte row and stands in for it when the row misses. The hook at this entry reads only
-     *          RCX, which is `this` for every virtual of the class, so a drifted slot index degrades the host-scope
-     *          election instead of crashing.
-     */
-    inline constexpr std::string_view HOST_SCOPE_VFUNC1_BIND_TYPE =
-        ".?AV?$VectorReflectPropertyBind@VDamageComponent@pa@@PEAVReflectObject@2@$00@pa@@";
-    inline constexpr std::size_t HOST_SCOPE_VFUNC1_SLOT = 66;
 
     /**
      * @brief host_scope OwnerVfunc2 - sibling per-host owner-container vtable slot. Same role as Vfunc1 (capture rcx
@@ -1941,15 +1931,6 @@ namespace Transmog
             -0x3b
         ),
     };
-
-    /**
-     * @brief RTTI witness for HostScopeVfunc2, see @ref HOST_SCOPE_VFUNC1_BIND_TYPE for the reasoning.
-     * @details The `$01` instantiation family holds this sibling vfunc; the scene-object bind is its most durable
-     *          member.
-     */
-    inline constexpr std::string_view HOST_SCOPE_VFUNC2_BIND_TYPE =
-        ".?AV?$VectorReflectPropertyBind@VSceneObject@pa@@PEAVReflectObject@2@$01@pa@@";
-    inline constexpr std::size_t HOST_SCOPE_VFUNC2_SLOT = 35;
 
     /**
      * @brief PropertyByteSetter - 4-byte property descriptor's BYTE-variant write path. Mid-hooked by
@@ -2074,18 +2055,6 @@ namespace Transmog
             )
         ),
     };
-
-    /**
-     * @brief RTTI witness for SetterByte: the color-property bind class whose vtable holds the setter, and its slot.
-     * @details The setter is the per-channel write path every `SimpleReflectPropertyBind<T, Color, ...>` instantiation
-     *          shares. Unlike the host-scope vfuncs, the mid-hook here rewrites R8, so the slot alone never arms a
-     *          hook: resolve_all_anchors() adopts it only when a SETTER_BYTE_CANDIDATES row confirms the byte-compare
-     *          chain inside the function the slot names. On a healthy build the slot and the ladder agree and the
-     *          agreement is logged; a disagreement is logged as a warning and the ladder value is kept.
-     */
-    inline constexpr std::string_view SETTER_BYTE_BIND_TYPE =
-        ".?AV?$SimpleReflectPropertyBind@VCustomAttributeColor@pa@@VColor@2@AEBV32@AEBV32@@pa@@";
-    inline constexpr std::size_t SETTER_BYTE_SLOT = 89;
 
     /**
      * @brief ColorTokenInterner - shader-property name interner. Maps an ASCII property name (e.g. "_tintColorR") to
@@ -2265,10 +2234,13 @@ namespace Transmog
      * does: the caller loads the manager from its global into rcx and calls the lookup right after.
      *
      * The consumer therefore scans the hooked registrar's own body, which makes exactly that call for the skill tag
-     * it registers. It enumerates every `mov rcx, [rip+disp32]` in a bounded window, keeps the one whose global holds
-     * an object of class @ref SKILL_INFO_MANAGER_RTTI_NAME, and takes the first `E8` call after it as the lookup. A
-     * class name survives relocation. A displacement does not. The window starts past the hooked prologue, so a
-     * sibling mod that inline-hooks the registrar entry does not hide the load.
+     * it registers. It enumerates every `mov rcx, [rip+disp32]` in a bounded window and keeps the first one that is
+     * followed by a direct call into an index lookup (@ref STATIC_INFO_LOOKUP_BOUND_CHECK_AOB). The registrar makes no
+     * lookup on any other manager in that window, so the shape names the SkillInfo pair. The window starts past the
+     * hooked prologue, so a sibling mod that inline-hooks the registrar entry does not hide the load.
+     *
+     * A wrong pair cannot cause a wrong suppression: the filter acts only when the looked-up row reaches a
+     * pa::GameAudioEffectBuffData instance, and a row of any other manager does not.
      *
      * The lookup bound-checks the index against the pa::StaticInfoManager2 count and returns the row's definition
      * pointer, or null for a miss. The consumer is SkillLookupFn in helm_audio_filter.cpp. Change it together with
@@ -2279,12 +2251,16 @@ namespace Transmog
     inline constexpr Pattern SKILL_MANAGER_LOAD_AOB = Pattern::literal("48 8B 0D ?? ?? ?? ??");
 
     /**
-     * @brief Decorated MSVC RTTI name of the manager whose lookup we want. Compared byte-exact
-     *        (DMK::rtti::vtable_is_type rejects substrings) so the sibling SkillTree / SkillTreeGroup / SkillGroup
-     *        managers cannot be mistaken for the SkillInfo one. A class rename in a future patch is the only edit this
-     *        primary path ever needs.
+     * @brief The bound check every pa::*InfoManager index lookup opens with, `cmp edx,[rcx+COUNT_OFFSET]`.
+     * @details It identifies the lookup family, not the instance. The displacement is
+     *          static_info::COUNT_OFFSET (static_info_manager.hpp), so the two change together.
      */
-    inline constexpr std::string_view SKILL_INFO_MANAGER_RTTI_NAME = ".?AVSkillInfoManager@pa@@";
+
+    // 3B 51 20      cmp edx, [rcx+0x20]
+    inline constexpr Pattern STATIC_INFO_LOOKUP_BOUND_CHECK_AOB = Pattern::literal("3B 51 20");
+
+    /// Bytes of a candidate lookup's entry searched for the bound check.
+    inline constexpr std::size_t STATIC_INFO_LOOKUP_HEAD_WINDOW = 0x30;
 
     /// Offset of the disp32 inside the `mov rcx,[rip+disp32]`.
     inline constexpr std::ptrdiff_t SKILL_MANAGER_LOAD_DISP_OFFSET = 3;
@@ -2299,9 +2275,9 @@ namespace Transmog
      * @brief `pa::GameAudioEffectBuffData` vtable - the class marker we compare buff-instance vtable pointers against
      *        to identify muffle-class skills.
      *
-     * Each `pa::GameAudioEffectBuffData` instance stores the address of vfunc[0] (= vtable + 8 bytes past the RTTI
-     * metadata ptr) in its first qword. The chain walk in helm_audio_filter.cpp resolves a tag's skill record ->
-     * per-level entry array -> first entry, then reads `*entry` and compares against the value resolved here.
+     * Each `pa::GameAudioEffectBuffData` instance stores the address of vfunc[0] in its first qword. The chain walk in
+     * helm_audio_filter.cpp resolves a tag's skill record -> per-level entry array -> first entry, then reads `*entry`
+     * and compares against the value resolved here.
      *
      * Resolution strategy: AOB on the class's CONSTRUCTOR, then RipRelative mode over the constructor's
      * `lea rax,[rip+disp32]` to compute the absolute vtable address. A direct AOB scan on the vtable bytes cannot
@@ -2313,27 +2289,20 @@ namespace Transmog
      * the sibling's vtable. Widening the tail does not help. The bytes are the same however far back it reaches.
      *
      * What separates them sits at the constructor HEAD: the class id written to `[rcx+8]` and the flag byte at
-     * `[rcx+0xA]`. The byte row below therefore spans head to vtable LEA in one window. That span is deliberate -
+     * `[rcx+0xA]`. Both byte rows below therefore span head to vtable LEA in one window. That span is deliberate -
      * it keeps the LEA's disp32 inside the matched bytes, so a field added anywhere in the constructor breaks the
      * match loudly instead of leaving the displacement pointing mid-instruction at a plausible wrong address.
      */
     inline const Candidate GAME_AUDIO_EFFECT_VTABLE_CANDIDATES[] = {
-        // Primary - resolve by RTTI mangled name. Every pa::GameAudioEffectBuffData instance stores its primary
-        // (COL.offset == 0) vtable base in its first qword, which is exactly what the byte row below recovers.
-        // Resolving by the patch-stable mangled name self-heals across the vtable relocations and the constructor
-        // reshuffles that move that byte anchor between builds. The backend is unique-only and fails closed, so an
-        // absent name falls through to the byte row.
-
-        Candidate::rtti_vtable("GameAudioEffectVtable_RTTI", ".?AVGameAudioEffectBuffData@pa@@"),
-
-        // Byte tier - constructor head (class id + flag byte) through the vtable LEA and the audio-class byte
+        // P1 - constructor head (class id + flag byte) through the vtable LEA and the audio-class byte
         // that follows the store. The row wildcards both `lea` displacements. Every other byte is a field-init op
         // of this one constructor. The resolved target is the vfunc[0] address, which is the value instances store
         // in their first qword.
         //
-        // There is no second byte tier. A shorter window has to drop either the head discriminator (and then it
-        // matches the sibling class too) or the LEA (and then there is no displacement to decode), so a second row
-        // is one that provably resolves to the wrong vtable. The RTTI row above is the redundancy.
+        // A row has to span head to LEA. A shorter window drops either the head discriminator (and then it matches the
+        // sibling class too) or the LEA (and then there is no displacement to decode). To check a re-derived row, read
+        // the vtable of the first level entry of skill 91000 in the live SkillInfo manager. It equals the resolved
+        // address.
 
         // A `[40-96]` bounded gap skips the field fill between the audio-class byte at `[rcx+0x3A]` and the vtable
         // LEA. That run is the part the sibling class emits byte-for-byte, so skipping it costs no uniqueness: the
@@ -2366,6 +2335,28 @@ namespace Transmog
                 "66 C7 41 08 56 02 C6 41 0A 01 33 D2 48 89 51 0C 66 C7 41 14 03 06 48 89 51 18 48 89 51 20 48 89 51 28 "
                 "48 8D 05 ?? ?? ?? ?? 48 89 41 30 B8 FF FF 00 00 66 89 41 38 88 51 3A [40-96] "
                 "| 48 8D 05 ?? ?? ?? ?? 48 89 01 C6 81 ?? 00 00 00 03"
+            ),
+            3,
+            7
+        ),
+
+        // P2 - the class id and flag byte, then one gap over every field store, then the vtable store through the
+        // return. It drops all of P1's interior fills, so a field added to or removed from the constructor leaves it
+        // standing. The gap's upper bound stays short of the next constructor's vtable store.
+
+        // 66 C7 41 08 56 02      mov word [rcx+0x8], 0x256
+        // C6 41 0A 01            mov byte [rcx+0xA], 0x1
+        // [100-160]              skipped run: every field fill up to the vtable store
+        // 48 8D 05 ?? ?? ?? ??   lea rax, [rip+d32]   <- result offset
+        // 48 89 01               mov [rcx], rax
+        // C6 81 ?? 00 00 00 03   mov byte [rcx+d32], 0x3
+        // 48 8B C1               mov rax, rcx
+        // C3                     ret
+        Candidate::rip_relative(
+            "GameAudioEffectVtable_P2_ClassIdToCtorReturn",
+            Pattern::literal(
+                "66 C7 41 08 56 02 C6 41 0A 01 [100-160] "
+                "| 48 8D 05 ?? ?? ?? ?? 48 89 01 C6 81 ?? 00 00 00 03 48 8B C1 C3"
             ),
             3,
             7
@@ -2468,7 +2459,7 @@ namespace Transmog
      *          classifies as `pa::GameAudioEffectBuffData` AND the host actor classifies as a configured protagonist.
      *          That drops the muffle tag set before the engine publishes it, which is what unmuffles voice under a
      *          plate helm.
-     *          The gate derives muffle-class membership from the engine's own RTTI rather than from a hardcoded
+     *          The gate derives muffle-class membership from the class vtable rather than from a hardcoded
      *          tag-id set, so it admits any future tag backed by the same class automatically. See
      *          helm_audio_filter.{cpp,hpp} for the gate rationale and the bypass-safety analysis on the single
      *          virtual call SUPPRESS bypasses.
@@ -2582,7 +2573,7 @@ namespace Transmog
      *
      * Signature `void *f(void **table, uint32_t slot)`. The body reads `table[slot]` and returns a live entry after it
      * clears the entry's dirty state. An empty entry gets an allocation through a switch over the slot kinds. Every
-     * caller loads `table` from `component+0x228` and null-checks the returned slot, never the table.
+     * caller null-checks the returned slot, never the table. ComponentParamTable hands out the table.
      *
      * Body layout, as the three rows below sign it:
      *
@@ -2592,7 +2583,7 @@ namespace Transmog
      *   +0x56   a byte index table and a dword offset table off the image base, then an indirect jump into one
      *           allocator case per kind
      *
-     * param_slot_guard hooks the entry and returns null for a null table. See param_slot_guard.hpp for the crash path.
+     * param_slot_guard hooks the entry and returns null for a table that holds no slots. See param_slot_guard.hpp.
      */
     inline const Candidate COMPONENT_PARAM_SLOT_CANDIDATES[] = {
         // P1 - the full prologue through the slot read and its null test. Entry-anchored. The row stops before the
@@ -2664,6 +2655,147 @@ namespace Transmog
     };
 
     /**
+     * @brief ComponentParamTable - the lazy accessor of a scene component's parameter-slot table.
+     *
+     * Signature `void **f(void *component)`. It returns the table at `component+0x230`, and calls
+     * ComponentParamTableCreate first when the field is null. It null-checks neither the component's render data nor
+     * the created table. Most callers pass the result to ComponentParamSlot. Some read a slot or write a flag byte
+     * through it directly.
+     */
+    inline const Candidate COMPONENT_PARAM_TABLE_CANDIDATES[] = {
+        // P1 - the prologue through the null test of the table field and the two render-data loads of the create path.
+        // Entry-anchored. A `[2-6]` gap spans the branch, because the compiler owns its width. The row wildcards the
+        // frame size and every component field offset, which move when the component grows.
+
+        // 40 53                     push rbx
+        // 48 83 EC ??               sub rsp, imm8
+        // 48 83 B9 ?? ?? 00 00 00   cmp qword [rcx+d32], 0x0   ; table field
+        // 48 8B D9                  mov rbx, rcx
+        // [2-6]                     jne <return>
+        // 48 8B 91 ?? ?? 00 00      mov rdx, [rcx+d32]
+        // 41 B1 01                  mov r9b, 0x1
+        // 4C 8B 81 ?? ?? 00 00      mov r8, [rcx+d32]
+        Candidate::direct(
+            "ComponentParamTable_P1_PrologueThroughCreateArgs",
+            Pattern::literal(
+                "40 53 48 83 EC ?? 48 83 B9 ?? ?? 00 00 00 48 8B D9 [2-6] 48 8B 91 ?? ?? 00 00 41 B1 01 "
+                "4C 8B 81 ?? ?? 00 00"
+            )
+        ),
+
+        // P2 - the create path at entry+0x13, past every stolen span of an inline hook on the entry. The scale load
+        // into xmm2 is what separates it from other two-field reads. Walk back 0x13 to the entry. Re-measure it
+        // whenever the prologue changes.
+
+        // 48 8B 91 ?? ?? 00 00         mov rdx, [rcx+d32]
+        // 41 B1 01                     mov r9b, 0x1
+        // 4C 8B 81 ?? ?? 00 00         mov r8, [rcx+d32]
+        // 48 8B 42 ??                  mov rax, [rdx+d8]
+        // C4 C1 7A 10 90 ?? ?? 00 00   vmovss xmm2, dword [r8+d32]
+        Candidate::direct(
+            "ComponentParamTable_P2_CreateArgsToScaleLoad",
+            Pattern::literal(
+                "48 8B 91 ?? ?? 00 00 41 B1 01 4C 8B 81 ?? ?? 00 00 48 8B 42 ?? C4 C1 7A 10 90 ?? ?? 00 00"
+            ),
+            -0x13
+        ),
+
+        // P3 - the resource select, the create call, and the epilogue at entry+0x3F. It shares no bytes with P1 or P2.
+        // The `+0x68` adjust is the resource field the create call receives by address. Walk back 0x3F to the entry.
+
+        // 0F B6 42 ??            movzx eax, byte [rdx+d8]
+        // 48 8B 54 C4 ??         mov rdx, [rsp+rax*8+d8]
+        // 48 83 C2 68            add rdx, 0x68
+        // E8 ?? ?? ?? ??         call <rel32>
+        // 48 8B 83 ?? ?? 00 00   mov rax, [rbx+d32]
+        // 48 83 C4 ??            add rsp, imm8
+        // 5B                     pop rbx
+        // C3                     ret
+        Candidate::direct(
+            "ComponentParamTable_P3_ResourceSelectToEpilogue",
+            Pattern::literal(
+                "0F B6 42 ?? 48 8B 54 C4 ?? 48 83 C2 68 E8 ?? ?? ?? ?? 48 8B 83 ?? ?? 00 00 48 83 C4 ?? 5B C3"
+            ),
+            -0x3f
+        ),
+    };
+
+    /**
+     * @brief ComponentParamTableCreate - allocates and fills a scene component's parameter-slot table.
+     *
+     * Signature `void f(void *component, void **resource_data, float scale, bool run_setup)`. It stores the new table
+     * at `component+0x230`, then reads the material name through `(*resource_data)+0x18` without a null check. The
+     * shared placeholder resource of a part with no mesh of its own holds null in that field. ComponentParamTable calls
+     * it, and two interaction effects inline the accessor and call it directly, so a guard on the accessor alone misses
+     * them.
+     */
+    inline const Candidate COMPONENT_PARAM_TABLE_CREATE_CANDIDATES[] = {
+        // P1 - the full prologue through the address of the table field. Entry-anchored. The row wildcards the frame
+        // immediates and the field offset.
+
+        // 48 89 5C 24 18         mov [rsp+0x18], rbx
+        // 44 88 4C 24 20         mov [rsp+0x20], r9b
+        // 48 89 54 24 10         mov [rsp+0x10], rdx
+        // 55                     push rbp
+        // 56                     push rsi
+        // 57                     push rdi
+        // 41 54                  push r12
+        // 41 55                  push r13
+        // 41 56                  push r14
+        // 41 57                  push r15
+        // 48 83 EC ??            sub rsp, imm8
+        // C5 F8 29 74 24 ??      vmovaps [rsp+d8], xmm6
+        // C5 F8 28 F2            vmovaps xmm6, xmm2
+        // 4C 8B FA               mov r15, rdx
+        // 48 8B E9               mov rbp, rcx
+        // 48 8D B1 ?? ?? 00 00   lea rsi, [rcx+d32]
+        Candidate::direct(
+            "ComponentParamTableCreate_P1_FullPrologue",
+            Pattern::literal(
+                "48 89 5C 24 18 44 88 4C 24 20 48 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 83 EC ?? "
+                "C5 F8 29 74 24 ?? C5 F8 28 F2 4C 8B FA 48 8B E9 48 8D B1 ?? ?? 00 00"
+            )
+        ),
+
+        // P2 - the argument parking at entry+0x24 through the TIB load that follows the first call. Walk back 0x24 to
+        // the entry. Re-measure it whenever the prologue changes.
+
+        // C5 F8 28 F2                  vmovaps xmm6, xmm2
+        // 4C 8B FA                     mov r15, rdx
+        // 48 8B E9                     mov rbp, rcx
+        // 48 8D B1 ?? ?? 00 00         lea rsi, [rcx+d32]
+        // E8 ?? ?? ?? ??               call <rel32>
+        // B9 ?? ?? 00 00               mov ecx, imm32
+        // 65 48 8B 04 25 58 00 00 00   mov rax, gs:[0x58]
+        Candidate::direct(
+            "ComponentParamTableCreate_P2_ArgParkToTibLoad",
+            Pattern::literal(
+                "C5 F8 28 F2 4C 8B FA 48 8B E9 48 8D B1 ?? ?? 00 00 E8 ?? ?? ?? ?? B9 ?? ?? 00 00 "
+                "65 48 8B 04 25 58 00 00 00"
+            ),
+            -0x24
+        ),
+
+        // P3 - the unguarded read itself at entry+0xD1: `*resource_data`, its `+0x18` field, and the name behind it. It
+        // shares no bytes with P1 or P2. Walk back 0xD1 to the entry.
+
+        // 49 8B 07               mov rax, [r15]
+        // 48 8B 48 18            mov rcx, [rax+0x18]
+        // 48 8D 54 24 ??         lea rdx, [rsp+d8]
+        // 48 8B 09               mov rcx, [rcx]
+        // E8 ?? ?? ?? ??         call <rel32>
+        // 48 8B 05 ?? ?? ?? ??   mov rax, [rip+d32]
+        // 48 8B 08               mov rcx, [rax]
+        Candidate::direct(
+            "ComponentParamTableCreate_P3_UnguardedNameRead",
+            Pattern::literal(
+                "49 8B 07 48 8B 48 18 48 8D 54 24 ?? 48 8B 09 E8 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 8B 08"
+            ),
+            -0xd1
+        ),
+    };
+
+    /**
      * @enum AnchorId
      * @brief Every address the mod resolves at startup. The enumerator order IS the registry table order.
      * @warning Index the results through these enumerators and never through a literal: inserting a row otherwise
@@ -2731,12 +2863,10 @@ namespace Transmog
         FrameUpdateXref,
         /// Component parameter-slot get-or-create entry, the param-slot guard hook site (code).
         ComponentParamSlot,
-        /// Vtable of HOST_SCOPE_VFUNC1_BIND_TYPE, the RTTI witness for HostScopeVfunc1 (data, .rdata).
-        HostScopeVfunc1Vtable,
-        /// Vtable of HOST_SCOPE_VFUNC2_BIND_TYPE, the RTTI witness for HostScopeVfunc2 (data, .rdata).
-        HostScopeVfunc2Vtable,
-        /// Vtable of SETTER_BYTE_BIND_TYPE, the RTTI witness for SetterByte (data, .rdata).
-        SetterByteVtable,
+        /// Lazy accessor of a component's parameter-slot table, a param-slot guard hook site (code).
+        ComponentParamTable,
+        /// Creator of a component's parameter-slot table, a param-slot guard hook site (code).
+        ComponentParamTableCreate,
         Count
     };
 

@@ -1,14 +1,14 @@
 #include "cdcore/controlled_char.hpp"
 #include "cdcore/anchors.hpp"
+#include "cdcore/field_heal.hpp"
 
 #include <Windows.h>
 
 #include <DetourModKit/logger.hpp>
 #include <DetourModKit/memory.hpp>
-#include <DetourModKit/rtti.hpp>
-#include <DetourModKit/rtti_dissect.hpp>
 #include <DetourModKit/scan.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -32,18 +32,26 @@
 
 namespace CDCore
 {
-    // INI-tunable self-heal landmark window (search radius per side, bytes), bound to [Advanced] SelfHealWindow by each
-    // consumer. 0x200 covers ~10x the worst historical manager drift (+0x30) with margin. The manager references
-    // pa::ClientUserActor exactly once (every neighboring slot is a different actor/container type or non-polymorphic,
-    // and the next pointer to the user actor lives megabytes away), so the window is decoy-free across its whole range
-    // - the size is a realistic-re-layout-reach choice, not a decoy bound. Raise it via the INI toward MAX_HEAL_WINDOW
-    // only if a patch shifts pa::ClientUserActor further from the nominal slot than this.
+    // INI-tunable self-heal window (search radius per side, bytes), bound to [Advanced] SelfHealWindow by each
+    // consumer. 0x200 covers ~10x the worst historical manager drift (+0x30) with margin. The structural test behind
+    // the heal follows three links and ends on Kliff's identity byte, so a wider sweep does not raise the odds of a
+    // decoy. Raise it via the INI toward HEAL_WINDOW_MAX only if a patch moves the user-actor slot further from the
+    // nominal one.
     inline constexpr int HEAL_WINDOW_DEFAULT = 0x200;
+    inline constexpr std::size_t HEAL_WINDOW_MAX = 0x1000;
 
     std::atomic<int> &heal_window_setting() noexcept
     {
         static std::atomic<int> s_heal_window{HEAL_WINDOW_DEFAULT};
         return s_heal_window;
+    }
+
+    std::size_t heal_window() noexcept
+    {
+        const int configured = heal_window_setting().load(std::memory_order_relaxed);
+        if (configured <= 0)
+            return static_cast<std::size_t>(HEAL_WINDOW_DEFAULT);
+        return std::min(static_cast<std::size_t>(configured), HEAL_WINDOW_MAX);
     }
 
     namespace
@@ -53,10 +61,10 @@ namespace CDCore
         // (+0x63). Sub-manager Kliff / controlled slots (+0x30 / +0x38), the 16-byte vec[2] = ChildContainer slot, the
         // 100-entry actor-list capacity, the 16-byte ptr+flag stride, and the live-flag value 0x0101 round out the
         // layout.
-        // mgr -> user_actor offset, with runtime self-heal. The seed comes from controlled_char.hpp. rtti_dissect
+        // mgr -> user_actor offset, with runtime self-heal. The seed comes from controlled_char.hpp. heal_chain_offsets
         // re-resolves mgr->user_actor from the live pa::ClientActorManager on the first walk, so a future manager
-        // re-layout self-corrects. heal_landmark checks the nominal slot first, so an unshifted binary short-circuits
-        // and the seed stays.
+        // re-layout self-corrects. It checks the nominal slot first, so an unshifted binary short-circuits and the
+        // seed stays.
         //
         // The actor-array descriptor is healed SEPARATELY (see heal_mgr_actor_array), NOT from this offset's healed
         // delta. Both live in the post-header region, but they move independently: the descriptor block can shift
@@ -65,7 +73,6 @@ namespace CDCore
         // facts and downgrades a detectable miss into a wrong answer, so each one resolves against the live object on
         // its own evidence.
         constexpr std::ptrdiff_t OFF_USER_ACTOR_NOMINAL = actor_chain_offsets::ACTOR_MANAGER_TO_USER_ACTOR;
-        constexpr std::string_view USER_ACTOR_MANGLED = ".?AVClientUserActor@pa@@";
 
         std::atomic<std::ptrdiff_t> s_off_user_actor{OFF_USER_ACTOR_NOMINAL};
         std::atomic<bool> s_chain_offsets_healed{false};
@@ -92,17 +99,6 @@ namespace CDCore
         std::atomic<bool> s_mgr_array_healed{false};
         std::atomic<int> s_mgr_array_heal_attempts{0};
 
-        // Resolved self-heal window: the [Advanced] SelfHealWindow value clamped to the DMK maximum. A non-positive
-        // (unset) value falls back to the default. Read once per heal attempt, never on a hot path.
-        [[nodiscard]] std::size_t heal_window() noexcept
-        {
-            const int configured = heal_window_setting().load(std::memory_order_relaxed);
-            if (configured <= 0)
-                return static_cast<std::size_t>(HEAL_WINDOW_DEFAULT);
-            const auto w = static_cast<std::size_t>(configured);
-            return w > DMK::rtti::MAX_HEAL_WINDOW ? DMK::rtti::MAX_HEAL_WINDOW : w;
-        }
-
         [[nodiscard]] std::ptrdiff_t off_user_actor() noexcept
         {
             return s_off_user_actor.load(std::memory_order_acquire);
@@ -119,96 +115,6 @@ namespace CDCore
         [[nodiscard]] std::ptrdiff_t off_mgr_actor_array_cap() noexcept
         {
             return off_mgr_actor_array() + MGR_ARRAY_CAP_REL;
-        }
-
-        /// pa::ClientActorManager, the object the ClientActorManagerGlobal slot publishes.
-        constexpr std::string_view ACTOR_MANAGER_MANGLED = ".?AVClientActorManager@pa@@";
-        std::atomic<bool> s_manager_type_checked{false};
-
-        // One-time identity check on the published manager. The slot ladder proves where the engine STORES the
-        // manager, not what the slot holds: a slot that moved by one pointer on a patch still yields a plausible heap
-        // pointer, and the walk then reads a neighboring object's fields as manager fields without ever faulting. The
-        // manager's own RTTI names its class, so a wrong slot reports itself once here instead of surfacing later as
-        // "companions lose transmog". Latches only once a vtable pointer is readable, because the manager may not
-        // exist yet during early startup, and the walk retries on its own.
-        void check_manager_type(std::uintptr_t mgr) noexcept
-        {
-            if (s_manager_type_checked.load(std::memory_order_acquire))
-                return;
-            const auto vtable = DMK::memory::read<std::uintptr_t>(DMK::Address{mgr});
-            if (!vtable || !DMK::memory::is_plausible_ptr(DMK::Address{*vtable}))
-                return;
-            s_manager_type_checked.store(true, std::memory_order_release);
-            if (DMK::rtti::vtable_is_type(DMK::Address{*vtable}, ACTOR_MANAGER_MANGLED))
-            {
-                DMK::log().debug("ClientActorManagerGlobal pointee verified as {}", ACTOR_MANAGER_MANGLED);
-                return;
-            }
-            DMK::log().warning(
-                "ClientActorManagerGlobal pointee {:#x} is not {} (vtable {:#x}). The slot ladder resolved a "
-                "neighboring global, and the player chain is not trustworthy on this build",
-                mgr,
-                ACTOR_MANAGER_MANGLED,
-                *vtable
-            );
-        }
-
-        // Re-entrant offset self-heal. Latches only on success (or the no-drift short-circuit inside heal_landmark).
-        // Until the player chain is wired the heal legitimately finds nothing: a user can sit at the main menu, where
-        // no pa::ClientUserActor exists yet, for any length of time. So it NEVER gives up and NEVER latches on failure
-        // - every walk retries until the fully-wired chain heals (this also avoids the interner-hook cold-load latch
-        // bug). The nominal seeds carry the meantime, and the walk's own plausibility gate rejects a garbage
-        // dereference, so an unhealed state can never mis-walk. A retry cap is therefore wrong here.
-        void heal_chain_offsets(std::uintptr_t mgr_base) noexcept
-        {
-            if (s_chain_offsets_healed.load(std::memory_order_acquire))
-                return;
-
-            DMK::rtti::Landmark lm{};
-            lm.base = DMK::Address{mgr_base};
-            lm.nominal_offset = OFF_USER_ACTOR_NOMINAL;
-            lm.window = heal_window();
-            lm.expected_mangled = std::string{USER_ACTOR_MANGLED};
-            // mgr+0x58 is a qword POINTER to a single-COL pa::ClientUserActor (COL offset 0, no multiple inheritance),
-            // so PointerToObject is the exact slot shape.
-            lm.indirection = DMK::rtti::Indirection::PointerToObject;
-
-            const auto hit = DMK::rtti::heal_landmark(lm);
-            if (!hit.has_value())
-            {
-                // NoMatch / Ambiguous / BadDescriptor: keep the nominal seeds and retry on the next walk. NoMatch is
-                // expected and benign before a save is loaded. Never publish a guessed offset. Surface a persistent
-                // failure only on a geometric schedule (every power-of-two walk) at DEBUG, so a real patch-day drift
-                // stays diagnosable with no flood of the per-walk path and no alarm on the normal main-menu wait.
-                const int n = s_chain_heal_attempts.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if ((n & (n - 1)) == 0)
-                    DMK::log().debug(
-                        "ActorChainOffsets not healed yet after {} walk(s) ({}); using nominal "
-                        "offsets, will keep retrying",
-                        n,
-                        hit.error().message()
-                    );
-                return;
-            }
-
-            const std::ptrdiff_t healed = hit->healed_offset;
-            const std::ptrdiff_t drift = healed - OFF_USER_ACTOR_NOMINAL;
-            // A walk that observes the latch must also observe the healed offset, so both stores release.
-            s_off_user_actor.store(healed, std::memory_order_release);
-            s_chain_offsets_healed.store(true, std::memory_order_release);
-            // One-shot confirmation that the rtti_dissect path engaged and the mgr->user_actor slot reverse-resolved to
-            // pa::ClientUserActor. A nonzero drift is a manager re-layout that self-corrected on a patch. Surface it
-            // as a WARNING so the offset change is easy to spot.
-            if (drift != 0)
-                DMK::log().warning(
-                    "ActorChainOffsets DRIFTED: mgr->userActor {:#x} nominal {:#x} drift {} - "
-                    "self-healed (manager layout changed)",
-                    healed,
-                    OFF_USER_ACTOR_NOMINAL,
-                    drift
-                );
-            else
-                DMK::log().info("ActorChainOffsets self-heal OK: mgr->userActor {:#x} (matches nominal)", healed);
         }
 
         /// Offset from pa::ClientUserActor to the CCOIA sub-manager.
@@ -244,6 +150,99 @@ namespace CDCore
         // protagonist codename).
         constexpr std::ptrdiff_t OFF_CCOIA_IDENTITY = 0x60;
         constexpr std::uint8_t KLIFF_HIGH_BYTE = 0xA0;
+
+        /// True when @p ccoia carries the Kliff category marker in the high byte of its identity dword.
+        [[nodiscard]] bool has_kliff_identity(std::uintptr_t ccoia) noexcept
+        {
+            const auto packed = DMK::memory::read<std::uint32_t>(DMK::Address{ccoia + OFF_CCOIA_IDENTITY}).value_or(0);
+            return static_cast<std::uint8_t>(packed >> 24) == KLIFF_HIGH_BYTE;
+        }
+
+        /// The vtable of a live polymorphic engine object, or 0 when @p object does not start with a pointer into the
+        /// host image.
+        [[nodiscard]] std::uintptr_t host_vtable(std::uintptr_t object) noexcept
+        {
+            static const DMK::Region s_host_image = DMK::Region::host();
+            if (!DMK::memory::is_plausible_ptr(DMK::Address{object}))
+                return 0;
+            const auto vtable = DMK::memory::read<std::uintptr_t>(DMK::Address{object}).value_or(0);
+            return s_host_image.contains(DMK::Address{vtable}) ? vtable : 0;
+        }
+
+        /**
+         * @brief Structural test for the manager field that points at pa::ClientUserActor.
+         * @details The engine image carries no class name for it, so the slot proves itself by what it reaches. The
+         *          user actor's sub-manager publishes the Kliff and the controlled CCOIA. Both are instances of one
+         *          class, and the first one carries Kliff's identity marker. No neighboring manager field satisfies
+         *          all of that.
+         */
+        [[nodiscard]] bool is_user_actor_slot(std::uintptr_t slot) noexcept
+        {
+            const auto user_actor = DMK::memory::read<std::uintptr_t>(DMK::Address{slot}).value_or(0);
+            if (host_vtable(user_actor) == 0)
+                return false;
+            constexpr std::array<std::ptrdiff_t, 2> steps{OFF_SUB_MANAGER, OFF_SUB_MGR_KLIFF};
+            const auto kliff_slot = DMK::memory::walk(DMK::Address{user_actor}, steps);
+            if (!kliff_slot)
+                return false;
+            const auto kliff = DMK::memory::read<std::uintptr_t>(*kliff_slot).value_or(0);
+            const auto controlled =
+                DMK::memory::read<std::uintptr_t>(kliff_slot->offset(OFF_SUB_MGR_CTRL - OFF_SUB_MGR_KLIFF)).value_or(0);
+            const auto kliff_vtable = host_vtable(kliff);
+            return kliff_vtable != 0 && host_vtable(controlled) == kliff_vtable && has_kliff_identity(kliff);
+        }
+
+        // Re-entrant offset self-heal. Latches only on success. Until the player chain is wired the heal legitimately
+        // finds nothing: a user can sit at the main menu for any length of time. So it NEVER gives up and NEVER
+        // latches on failure - every walk retries until the fully-wired chain heals. The nominal seeds carry the
+        // meantime, and the walk's own plausibility gate rejects a garbage dereference, so an unhealed state can never
+        // mis-walk. A retry cap is therefore wrong here.
+        //
+        // The heal also stands in for an identity check on the manager itself. A slot ladder that resolves a
+        // neighboring global yields an object with no such field, so the heal never latches and the line below repeats.
+        void heal_chain_offsets(std::uintptr_t mgr_base) noexcept
+        {
+            if (s_chain_offsets_healed.load(std::memory_order_acquire))
+                return;
+
+            const auto healed = find_field_offset(
+                OFF_USER_ACTOR_NOMINAL,
+                heal_window(),
+                [mgr_base](std::ptrdiff_t offset) noexcept { return is_user_actor_slot(mgr_base + offset); }
+            );
+            if (!healed)
+            {
+                // Expected and benign before a save is loaded. Never publish a guessed offset. Surface a persistent
+                // failure only on a geometric schedule (every power-of-two walk) at DEBUG, so a real patch-day drift
+                // stays diagnosable with no flood of the per-walk path and no alarm on the normal main-menu wait.
+                const int n = s_chain_heal_attempts.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if ((n & (n - 1)) == 0)
+                    DMK::log().debug(
+                        "ActorChainOffsets not healed yet after {} walk(s) (no field of manager {:#x} reaches the "
+                        "Kliff CCOIA); using nominal offsets, will keep retrying",
+                        n,
+                        mgr_base
+                    );
+                return;
+            }
+
+            const std::ptrdiff_t drift = *healed - OFF_USER_ACTOR_NOMINAL;
+            // A walk that observes the latch must also observe the healed offset, so both stores release.
+            s_off_user_actor.store(*healed, std::memory_order_release);
+            s_chain_offsets_healed.store(true, std::memory_order_release);
+            // A nonzero drift is a manager re-layout that self-corrected on a patch. Surface it as a WARNING so the
+            // offset change is easy to spot.
+            if (drift != 0)
+                DMK::log().warning(
+                    "ActorChainOffsets DRIFTED: mgr->userActor {:#x} nominal {:#x} drift {} - "
+                    "self-healed (manager layout changed)",
+                    *healed,
+                    OFF_USER_ACTOR_NOMINAL,
+                    drift
+                );
+            else
+                DMK::log().info("ActorChainOffsets self-heal OK: mgr->userActor {:#x} (matches nominal)", *healed);
+        }
 
         // Scan bound for the actor array. The snapshot reads the engine's own capacity field on every call so the
         // bound tracks the array as it grows, then clamps it to a sane window: a read below the floor counts as
@@ -341,8 +340,8 @@ namespace CDCore
         //   Kliff   -> ".../cd_phm_macduff/cd_phm_macduff_00000.app_xml"
         //   Damiane -> ".../cd_phw_damian/cd_phw_damian_00000.app_xml"
         //   Oongka  -> ".../cd_phm_oongka/cd_phm_oongka_00000.app_xml"
-        // The path is bound at actor spawn and survives outfit changes, animation transitions, and save-load. NPCs do
-        // not carry an appearance config at this offset and fail the substring test.
+        // The path is bound at actor spawn and survives outfit changes, animation transitions, and save-load. An NPC
+        // path carries another codename and fails the substring test.
         //
         // Chosen over the body-mesh path (which sits at the sibling +0x28->+0x18 offsets) because the body-mesh string
         // is skeleton-archetype-keyed ("phw" identifies the female-warrior skeleton, shared by any future female
@@ -364,26 +363,21 @@ namespace CDCore
         //       p1 +0x40 -> pa::ClientCharacterControlActorComponent
         //       p1 +0x48 -> pa::ClientVehicleActorComponent
         //
-        // Step 2 (locate the CCC inside p1) walks the table by RTTI/vtable rather than fixed offset, so the chain is
-        // session-stable regardless of how many components register. The walk runs through
-        // `DMK::rtti::find_in_pointer_table` against `CCC_TYPE_DESCRIPTOR_NAME`. Steps 3 (+0x40) and 4 (+0x38)
-        // dereference fixed members of the resolved CCC and are structurally stable.
+        // Step 2 (locate the CCC inside p1) therefore identifies the component by class rather than by fixed offset.
+        // The engine image carries no class name for it, so find_char_control_component learns the class vtable from
+        // the first component whose own +0x40 -> +0x38 chain ends on an appearance-config path, and matches that vtable
+        // afterwards. Steps 3 (+0x40) and 4 (+0x38) dereference fixed members of the resolved CCC and are structurally
+        // stable.
         constexpr std::ptrdiff_t OFF_APPEAR_CHAIN1 = 0x68;
         constexpr std::ptrdiff_t OFF_APPEAR_CHAIN3 = 0x40;
         constexpr std::ptrdiff_t OFF_APPEAR_CHAIN4 = 0x38;
 
-        // The equip-slot component is pinned to a fixed slot of the same component table, so it needs no RTTI walk.
+        // The equip-slot component is pinned to a fixed slot of the same component table, so it needs no class match.
         constexpr std::ptrdiff_t OFF_EQUIP_SLOT_COMPONENT = 0x38;
-
-        // RTTI mangled-name string of the target component class. MSVC encodes class types as `.?AV<name>@<scope>@@`.
-        // The engine consistently namespaces gameplay components in `pa::`, so this name is stable across patches that
-        // do not rename or move the class. The match is an exact byte-equal compare with no substring scan, which
-        // rules out a collision with a derived or sibling class that shares a prefix.
-        constexpr std::string_view CCC_TYPE_DESCRIPTOR_NAME = ".?AVClientCharacterControlActorComponent@pa@@";
 
         // Maximum number of component-pointer slots to scan inside the p1 table. The table is component-type-id indexed
         // and therefore sparse. A typical protagonist populates roughly 30 slots inside a 64-slot window. A 64-slot
-        // sweep covers any realistic engine expansion and keeps the cold-path RTTI scan bounded to a single page read.
+        // sweep covers any realistic engine expansion and keeps the cold-path scan bounded.
         constexpr std::size_t COMPONENT_TABLE_SLOTS = 64;
 
         // MSVC std::string: when content >= 16 chars the heap-buffer pointer lives at +0x00 of the struct. A smaller
@@ -397,6 +391,11 @@ namespace CDCore
         // search is restricted to the suffix after this anchor so a path component earlier in the tree that happens to
         // contain a codename substring (very unlikely, but defensive) cannot cause a false positive.
         constexpr std::string_view APPEAR_ANCHOR = "/cd_";
+
+        // Head and tail every appearance-config path carries, protagonist or NPC. They are what makes a string prove
+        // the class of the component that owns it.
+        constexpr std::string_view APPEAR_PATH_PREFIX = "character/appearance/";
+        constexpr std::string_view APPEAR_PATH_SUFFIX = ".app_xml";
 
         // Default character-subfolder substrings. Each protagonist's appearance path embeds the full subfolder name
         // twice (subfolder + filename), so a plain substring search is reliable. The default is the full
@@ -526,7 +525,6 @@ namespace CDCore
                 const auto mgr = *reinterpret_cast<const volatile std::uintptr_t *>(player_base);
                 if (!DMK::memory::is_plausible_ptr(DMK::Address{mgr}))
                     return out;
-                check_manager_type(mgr);
                 heal_chain_offsets(mgr);
                 const auto user_actor = *reinterpret_cast<const volatile std::uintptr_t *>(mgr + off_user_actor());
                 if (!DMK::memory::is_plausible_ptr(DMK::Address{user_actor}))
@@ -636,43 +634,98 @@ namespace CDCore
             }
         }
 
-        // RTTI-based component-table walker
+        // Component-table walker
 
-        // Cached vtable address of the target component class (.?AVClientCharacterControlActorComponent@pa@@).
-        // Image-resident and stable for the process lifetime. An RTTI scan learns it once, on the first successful
-        // chain walk.
-        DMK::rtti::PointerTableCache s_ccc_vtable;
+        // Vtable of pa::ClientCharacterControlActorComponent and the table slot it was last seen in. Both are learned
+        // from the first live actor and stay valid for the process lifetime, because the vtable is image-resident. The
+        // slot is only a hint that saves the sweep. The vtable decides.
+        std::atomic<std::uintptr_t> s_ccc_vtable{0};
+        std::atomic<std::size_t> s_ccc_slot_hint{0};
 
-        // Walk CCOIA +0x68 -> [CCC via RTTI] -> +0x40 -> +0x38 to reach the appearance-config std::string. Resolves
-        // heap-buffer against inline layout and returns the start address of ASCII content. Returns 0 on any torn
-        // link.
-        std::uintptr_t resolve_appearance_path_buffer(std::uintptr_t ccoia) noexcept
+        /**
+         * @brief Start address of the ASCII appearance-config path that @p ccc owns, or 0 on any torn link.
+         * @details Walks CCC +0x40 -> +0x38 to the path's std::string, then picks the heap buffer or the inline layout.
+         */
+        [[nodiscard]] std::uintptr_t appearance_path_buffer(std::uintptr_t ccc) noexcept
         {
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{ccoia}))
+            constexpr std::array<std::ptrdiff_t, 3> steps{OFF_APPEAR_CHAIN3, OFF_APPEAR_CHAIN4, OFF_STRING_BUF_PTR};
+            const auto string_head = DMK::memory::walk(DMK::Address{ccc}, steps);
+            if (!string_head)
                 return 0;
-            const auto p1 = DMK::memory::read<std::uintptr_t>(DMK::Address{ccoia + OFF_APPEAR_CHAIN1}).value_or(0);
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{p1}))
+            const auto heap_buffer = DMK::memory::read<std::uintptr_t>(*string_head).value_or(0);
+            return DMK::memory::is_plausible_ptr(DMK::Address{heap_buffer}) ? heap_buffer : string_head->raw();
+        }
+
+        /// True when @p component owns an appearance-config path, which only a character-control component does.
+        [[nodiscard]] bool owns_appearance_path(std::uintptr_t component) noexcept
+        {
+            char buf[APPEAR_PATH_READ_MAX]{};
+            std::size_t len = 0;
+            if (!safe_read_ascii(appearance_path_buffer(component), buf, sizeof(buf), len))
+                return false;
+            const std::string_view path{buf, len};
+            return path.starts_with(APPEAR_PATH_PREFIX) && path.ends_with(APPEAR_PATH_SUFFIX);
+        }
+
+        /**
+         * @brief Find the character-control component in an actor's component table.
+         * @param table Component-pointer table base, from CCOIA +0x68.
+         * @return The component, or 0 when the table holds none or no live actor has proven the class vtable yet.
+         * @details The first component that owns an appearance path proves the class vtable. Every later lookup
+         *          compares that vtable only, so it also finds the component of an actor whose own path is not wired
+         *          yet.
+         */
+        [[nodiscard]] std::uintptr_t find_char_control_component(std::uintptr_t table) noexcept
+        {
+            if (!DMK::memory::is_plausible_ptr(DMK::Address{table}))
                 return 0;
-            const auto ccc_hit = DMK::rtti::find_in_pointer_table(
-                DMK::Address{p1},
-                COMPONENT_TABLE_SLOTS,
-                CCC_TYPE_DESCRIPTOR_NAME,
-                s_ccc_vtable
-            );
-            const std::uintptr_t ccc = ccc_hit ? ccc_hit->raw() : 0;
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{ccc}))
-                return 0;
-            const auto p3 = DMK::memory::read<std::uintptr_t>(DMK::Address{ccc + OFF_APPEAR_CHAIN3}).value_or(0);
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{p3}))
-                return 0;
-            const auto str_struct = DMK::memory::read<std::uintptr_t>(DMK::Address{p3 + OFF_APPEAR_CHAIN4}).value_or(0);
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{str_struct}))
-                return 0;
-            const auto buf_ptr =
-                DMK::memory::read<std::uintptr_t>(DMK::Address{str_struct + OFF_STRING_BUF_PTR}).value_or(0);
-            if (DMK::memory::is_plausible_ptr(DMK::Address{buf_ptr}))
-                return buf_ptr;
-            return str_struct; // inline fallback
+            const auto slot_component = [table](std::size_t slot) noexcept -> std::uintptr_t
+            {
+                return DMK::memory::read<std::uintptr_t>(DMK::Address{table + slot * sizeof(std::uintptr_t)})
+                    .value_or(0);
+            };
+
+            const auto known_vtable = s_ccc_vtable.load(std::memory_order_acquire);
+            if (known_vtable != 0)
+            {
+                const auto hinted = slot_component(s_ccc_slot_hint.load(std::memory_order_relaxed));
+                if (host_vtable(hinted) == known_vtable)
+                    return hinted;
+            }
+            for (std::size_t slot = 0; slot < COMPONENT_TABLE_SLOTS; ++slot)
+            {
+                const auto component = slot_component(slot);
+                const auto vtable = host_vtable(component);
+                if (vtable == 0)
+                    continue;
+                const bool is_match = known_vtable != 0 ? vtable == known_vtable : owns_appearance_path(component);
+                if (!is_match)
+                    continue;
+
+                s_ccc_slot_hint.store(slot, std::memory_order_relaxed);
+                // The first proof wins. Two threads that race here proved the same class, so the loser changes nothing.
+                std::uintptr_t unproven = 0;
+                if (known_vtable == 0 &&
+                    s_ccc_vtable.compare_exchange_strong(unproven, vtable, std::memory_order_acq_rel))
+                {
+                    DMK::log().info(
+                        "Character-control component identified by its appearance path: slot {} vtable {:#x}",
+                        slot,
+                        vtable
+                    );
+                }
+                return component;
+            }
+            return 0;
+        }
+
+        /// Start address of the appearance-config path of @p ccoia, or 0 on any torn link.
+        [[nodiscard]] std::uintptr_t resolve_appearance_path_buffer(std::uintptr_t ccoia) noexcept
+        {
+            constexpr std::array<std::ptrdiff_t, 2> steps{OFF_APPEAR_CHAIN1, 0};
+            const auto table = DMK::memory::walk(DMK::Address{ccoia}, steps);
+            const auto ccc = table ? find_char_control_component(table->raw()) : 0;
+            return ccc != 0 ? appearance_path_buffer(ccc) : 0;
         }
 
         // CCOIA classification
@@ -710,11 +763,7 @@ namespace CDCore
             const auto by_appearance = classify_by_appearance(ccoia);
             if (by_appearance != 0)
                 return by_appearance;
-            const auto packed = DMK::memory::read<std::uint32_t>(DMK::Address{ccoia + OFF_CCOIA_IDENTITY}).value_or(0);
-            const auto high_byte = static_cast<std::uint8_t>((packed >> 24) & 0xFFu);
-            if (high_byte == KLIFF_HIGH_BYTE)
-                return 1;
-            return 0;
+            return has_kliff_identity(ccoia) ? 1 : 0;
         }
 
         /// Maps a controlled character onto the 1-based index the public API publishes.
@@ -985,36 +1034,14 @@ namespace CDCore
             s_codename_oongka = oongka;
     }
 
-    std::uintptr_t find_component_in_table(
-        std::uintptr_t p1,
-        std::string_view rtti_name,
-        DMK::rtti::PointerTableCache &vtable_cache
-    ) noexcept
+    std::uintptr_t char_control_component_for_equipslot(std::uintptr_t equip_slot) noexcept
     {
-        const auto hit =
-            DMK::rtti::find_in_pointer_table(DMK::Address{p1}, COMPONENT_TABLE_SLOTS, rtti_name, vtable_cache);
-        return hit ? hit->raw() : 0;
-    }
-
-    std::uintptr_t find_component_for_equipslot(
-        std::uintptr_t equip_slot,
-        std::string_view rtti_name,
-        DMK::rtti::PointerTableCache &vtable_cache
-    ) noexcept
-    {
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{equip_slot}))
-            return 0;
         // ClientEquipSlotActorComponent + 0x08 = back-pointer to pa::ClientChildOnlyInGameActor (the CCOIA). Then the
         // standard CCOIA + OFF_APPEAR_CHAIN1 hop to the component table.
         constexpr std::ptrdiff_t OFF_EQUIP_SLOT_CCOIA_BACKREF = 0x08;
-        const auto ccoia =
-            DMK::memory::read<std::uintptr_t>(DMK::Address{equip_slot + OFF_EQUIP_SLOT_CCOIA_BACKREF}).value_or(0);
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{ccoia}))
-            return 0;
-        const auto p1 = DMK::memory::read<std::uintptr_t>(DMK::Address{ccoia + OFF_APPEAR_CHAIN1}).value_or(0);
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{p1}))
-            return 0;
-        return find_component_in_table(p1, rtti_name, vtable_cache);
+        constexpr std::array<std::ptrdiff_t, 3> steps{OFF_EQUIP_SLOT_CCOIA_BACKREF, OFF_APPEAR_CHAIN1, 0};
+        const auto table = DMK::memory::walk(DMK::Address{equip_slot}, steps);
+        return table ? find_char_control_component(table->raw()) : 0;
     }
 
 } // namespace CDCore

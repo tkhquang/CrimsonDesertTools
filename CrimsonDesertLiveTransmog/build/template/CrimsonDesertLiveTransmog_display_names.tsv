@@ -3420,7 +3420,6 @@ Item_gimmick_in_dpf_carpet_0015	Wide Multicolor Knotted Carpet
 Item_gimmick_in_dpf_carpet_0016	Round Wide Moonlit Garden Carpet
 Item_gimmick_in_dpf_carpet_0017	Captain's Carpet of Dignity
 Item_gimmick_in_dpf_stool_0001	Whitesand Arched Table
-Item_gimmick_island_warehouse_box_0001	Island Storage
 Item_gimmick_item_tool_book_0001	Book
 Item_gimmick_item_tool_bookstand_0001	Book Stand
 Item_gimmick_jail_metal_spawn_01	Iron Prison Cell
@@ -3629,21 +3628,6 @@ Item_lamp_streetlamp_03	Wooden Streetlight
 Item_lamp_streetlamp_03_index01	Red Wooden Streetlight
 Item_lamp_streetlamp_03_index02	Bright Wooden Streetlight
 Item_marnigolem_scarecrow_01	Training Mechanical Dummy
-Item_me_00_str_cliffarmory_100_0001	Camp Weapons Storage
-Item_me_00_str_cliffcamp_000_0001	Camp Garrison
-Item_me_00_str_cliffcamp_000_0002	Camp Garrison
-Item_me_00_str_cliffcamp_100_0001	Camp Garrison
-Item_me_00_str_clifffood_100_0001	Camp Food Storage
-Item_me_00_str_cliffhotel_300_0001	Camp Inn
-Item_me_00_str_cliffhouse_000_0001	Camp Barracks
-Item_me_00_str_cliffhouse_000_0002	Camp Barracks
-Item_me_00_str_cliffhouse_100_0001	Camp Barracks
-Item_me_00_str_cliffhouse_200_0001	Camp Barracks
-Item_me_00_str_cliffhouse_300_0001	Camp Barracks
-Item_me_00_str_cliffmoney_000_0001	Camp Funds Storage
-Item_me_00_str_cliffstone_001_0001	Camp Stone Storage
-Item_me_00_str_clifftrade_200_0001	Camp Trade Goods Storage
-Item_me_00_str_cliffwood_000_0001	Camp Timber Warehouse
 Item_me_00_str_door_set_000_0001	Wooden Interior Door
 Item_me_00_str_door_set_000_0002	Iron Nail Interior Door
 Item_me_00_str_door_set_000_0003	Iron Interior Wooden Door

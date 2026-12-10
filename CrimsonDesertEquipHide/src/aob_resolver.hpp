@@ -33,24 +33,16 @@ namespace EquipHide
 
     /**
      * @brief ChildActor (pa::ClientChildOnlyInGameActor) vtable.
-     * @details Resolves by RTTI mangled name first (patch-stable, self-healing), with two nearby RIP-relative byte
-     *          loads as fallback. Each byte candidate resolves to the `lea rax, [rip+disp32]` that loads the vtable
-     *          base. That base is also the primary (COL.offset == 0) vtable that the RTTI backend returns for the
-     *          class, so every tier resolves the same pointer.
-     * @note A 3-row ladder resolving the vtable address (data in .rdata, not code).
+     * @details Two nearby RIP-relative byte rows. Each resolves to the `lea rax, [rip+disp32]` that loads the vtable
+     *          base in the class allocator. The engine image carries no RTTI for this class, so no name lookup can
+     *          stand in for them.
+     * @note A 2-row ladder resolving the vtable address (data in .rdata, not code).
      */
     inline const Candidate CHILD_ACTOR_VTBL_CANDIDATES[] = {
 
         // Branch-encoding caveat (aob-signatures.md, the short Jcc rel8 rule): neither byte row crosses a branch whose
         // encoding it pins. P1 stops at the vtable store, ahead of the jmp-over-fallback that follows it, and P2
         // carries its preceding jz in a `[2-6]` bounded gap, so it admits the rel8 and the rel32 form alike.
-
-        // Primary - resolve the vtable by its RTTI mangled name. The AllocCtor stores ClientChildOnlyInGameActor's
-        // primary vtable into the new object, so the RTTI backend yields the exact pointer the byte tiers below
-        // recover. The mangled name is patch-stable, so this tier self-heals across the vtable relocations and
-        // jmp-encoding flips the byte anchors are sensitive to. require_unique does not apply: the RTTI backend is
-        // unique-only and fails closed on an ambiguous name, so the ladder falls through to the byte tiers.
-        Candidate::rtti_vtable("ChildActorVtbl_RTTI", ".?AVClientChildOnlyInGameActor@pa@@"),
 
         // P1 - truncated: ends at the `mov [rsi], rax` that stores the vtable. It does not cross the trailing `EB 03`
         // jmp, so it survives a jmp-encoding flip.

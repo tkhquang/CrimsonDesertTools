@@ -35,7 +35,7 @@ The ladder that resolves this slot lives in `cdcore/anchors.hpp`. It is not the 
         +0xD8  -> controlled CCOIA
 ```
 
-The three offsets are owned once, by `CDCore::actor_chain_offsets` in `cdcore/controlled_char.hpp`. `ACTOR_MANAGER_TO_USER_ACTOR` is the field most likely to move on a patch. The CDCore walk re-derives it at runtime through an RTTI dissection of the live manager. The WorldSystem-rooted walks read the constant and do not self-heal.
+The three offsets are owned once, by `CDCore::actor_chain_offsets` in `cdcore/controlled_char.hpp`. `ACTOR_MANAGER_TO_USER_ACTOR` is the field most likely to move on a patch. The CDCore walk re-derives it at runtime: it takes the manager field whose sub-manager publishes the Kliff CCOIA. The WorldSystem-rooted walks read the constant and do not self-heal.
 
 ### 1.3 CCOIA to the equip-slot component
 
@@ -60,7 +60,7 @@ Identity comes from the appearance-config asset path, not from a numeric field:
 
 ```text
 CCOIA + 0x68 -> component pointer table
-  RTTI name match pa::ClientCharacterControlActorComponent
+  class match (learned vtable) pa::ClientCharacterControlActorComponent
     +0x40 -> +0x38    std::string
 ```
 
@@ -70,7 +70,7 @@ CCOIA + 0x68 -> component pointer table
 | Damiane | `cd_phw_damian` |
 | Oongka | `cd_phm_oongka` |
 
-The component table is sparse, and the class slot moves between cold load and steady state. The walk therefore matches the class by RTTI name, not by a fixed slot offset. The path embeds the codename twice, in the subfolder and in the filename. The engine binds the appearance config at actor spawn. It does not change with outfit, animation or save load, so the classification is stable across sessions. A humanoid NPC carries no config at this path and classifies as `Unknown`.
+The component table is sparse, and the class slot moves between cold load and steady state. The walk therefore matches the class, not a fixed slot offset. The engine image carries no RTTI for its gameplay classes, so CDCore learns the class vtable from the first component whose own `+0x40 -> +0x38` chain ends on a `character/appearance/*.app_xml` path, and matches that vtable afterwards. The path embeds the codename twice, in the subfolder and in the filename. The engine binds the appearance config at actor spawn. It does not change with outfit, animation or save load, so the classification is stable across sessions. A humanoid NPC carries another codename, or no path at all, and classifies as `Unknown`.
 
 The codename is character-specific rather than a skeleton archetype. A future protagonist on Damiane's skeleton therefore classifies as `Unknown` instead of as Damiane.
 
@@ -233,9 +233,9 @@ Roles shared with EquipHide live in `cdcore/anchors.hpp`. Every ladder resolves 
 | Audio | `HelmAudioRegistrar`, `GameAudioEffectVtable` |
 | Frame and world | `FrameUpdate`, `FrameUpdateXref`, `WorldSystem`, `PlayerStatic` |
 | Registries | `StringInfoRegistry`, `StringInfoVtable`, `LoaderRegistry` |
-| Vtable witnesses | `HostScopeVfunc1Vtable`, `HostScopeVfunc2Vtable`, `SetterByteVtable` |
+| Crash guard | `ComponentParamSlot`, `ComponentParamTable`, `ComponentParamTableCreate` |
 
-Two validators stand behind the table. Each entry rejects a value outside the host image, and a code entry additionally rejects a site whose first byte cannot begin an instruction. Three hooked functions carry an RTTI witness: the registry resolves the class vtable by mangled name and corroborates the byte ladder against the vtable slot. A disagreement is logged.
+Two validators stand behind the table. Each entry rejects a value outside the host image, and a code entry additionally rejects a site whose first byte cannot begin an instruction. `FrameUpdate` also carries a string-xref witness, and a disagreement between the two fails it closed.
 
 The startup summary line reports the resolved count, the failures and the unsupported entries. Read it first on patch day.
 

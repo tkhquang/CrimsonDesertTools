@@ -83,8 +83,6 @@ namespace Transmog::prefab_wrapper_swap
     constexpr std::size_t LOADER_NAME_CAP = 96;
     constexpr std::uint32_t MIN_PLAUSIBLE_COUNT = 100;
     constexpr std::uint32_t MAX_PLAUSIBLE_COUNT = 200000;
-    /// MSVC RTTI name of the registry object the StringInfoRegistry slot publishes.
-    constexpr std::string_view STRING_INFO_MANAGER_RTTI_NAME = ".?AVStringInfoManager@pa@@";
 
     // Runtime-resolved data globals
     //
@@ -775,37 +773,6 @@ namespace Transmog::prefab_wrapper_swap
         if (!DMK::memory::is_plausible_ptr(DMK::Address{registry_ptr}))
             return 0;
 
-        // One-time identity check on the registry object. The slot ladder proves where the engine STORES the
-        // pa::StringInfoManager, not what the slot holds: a slot that moved by one pointer on a patch still yields a
-        // plausible heap pointer, and the walk below then reads a neighboring object's count and array fields, which
-        // the plausibility bands can pass. The object's own RTTI names its class, so a wrong slot reports itself once
-        // here instead of as an empty or garbage catalog.
-        static std::atomic<bool> s_registry_type_checked{false};
-        if (!s_registry_type_checked.load(std::memory_order_acquire))
-        {
-            const auto vtable = DMK::memory::read<std::uintptr_t>(DMK::Address{registry_ptr});
-            if (vtable && DMK::memory::is_plausible_ptr(DMK::Address{*vtable}))
-            {
-                s_registry_type_checked.store(true, std::memory_order_release);
-                if (DMK::rtti::vtable_is_type(DMK::Address{*vtable}, STRING_INFO_MANAGER_RTTI_NAME))
-                {
-                    logger.debug(
-                        "[prefab-swap] StringInfoRegistry pointee verified as {}",
-                        STRING_INFO_MANAGER_RTTI_NAME
-                    );
-                }
-                else
-                {
-                    logger.warning(
-                        "[prefab-swap] StringInfoRegistry pointee {:#x} is not {} (vtable {:#x}). The slot ladder "
-                        "resolved a neighboring global, and the catalog walk is not trustworthy on this build",
-                        registry_ptr,
-                        STRING_INFO_MANAGER_RTTI_NAME,
-                        *vtable
-                    );
-                }
-            }
-        }
         const auto count =
             DMK::memory::read<std::uint32_t>(DMK::Address{registry_ptr + static_info::COUNT_OFFSET}).value_or(0);
         const auto array_ptr =
@@ -813,6 +780,30 @@ namespace Transmog::prefab_wrapper_swap
         if (count < MIN_PLAUSIBLE_COUNT || count > MAX_PLAUSIBLE_COUNT ||
             !DMK::memory::is_plausible_ptr(DMK::Address{array_ptr}))
             return 0;
+
+        // One-time identity check on the registry object. The slot ladder proves where the engine STORES the
+        // pa::StringInfoManager, not what the slot holds: a slot that moved by one pointer on a patch yields a sibling
+        // manager with the same container layout, and every guard below then passes on the wrong catalog. StringInfo is
+        // the one manager whose rows carry no name, so each of its rows holds the engine's static empty wrapper, and a
+        // sibling's rows do not.
+        static std::atomic<bool> s_registry_type_checked{false};
+        const auto empty_name = s_string_info_vtable.load(std::memory_order_acquire);
+        if (empty_name != 0 && !s_registry_type_checked.exchange(true, std::memory_order_acq_rel))
+        {
+            const auto first_name =
+                DMK::memory::read<std::uintptr_t>(DMK::Address{static_info::name_slot(array_ptr, 0)}).value_or(0);
+            if (first_name == empty_name)
+                logger.debug("[prefab-swap] StringInfoRegistry pointee verified: its rows carry the empty name");
+            else
+                logger.warning(
+                    "[prefab-swap] StringInfoRegistry pointee {:#x} names its rows ({:#x}, expected {:#x}), so it is "
+                    "not the StringInfo manager. The slot ladder resolved a neighboring global, or the row layout "
+                    "changed, and the catalog walk is not trustworthy on this build",
+                    registry_ptr,
+                    first_name,
+                    empty_name
+                );
+        }
 
         // Bulk-copy the row array so the inner loop reads from process memory without a per-element SEH frame. Falls
         // back to per-row SEH reads if the bulk copy faults. The copy holds whole rows, so an entry pointer sits at

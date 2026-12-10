@@ -557,16 +557,11 @@ namespace Transmog::real_part_tear_down
         // probe of this one pointer is necessary, because SafeTearDown faults when it is null. It is also sufficient,
         // because the transition coincides with the end of the cold-load fault window.
         //
-        // The CCC instance is located by MSVC RTTI mangled name rather than by a fixed slot offset, so the slot drift
-        // documented in CDCore controlled_char does not affect this probe. Only the +0x130 sub-handler offset lives in
-        // LT. The a1 -> CCOIA -> p1 chain offsets live inside CDCore.
+        // CDCore locates the CCC instance by class rather than by a fixed slot offset, so the slot drift documented in
+        // CDCore controlled_char does not affect this probe. Only the +0x130 sub-handler offset lives in LT. The
+        // a1 -> CCOIA -> component table offsets live inside CDCore.
         constexpr std::ptrdiff_t off_ccc_sub_handler = 0x130;
-        // Generation-checked: the cache re-validates itself when the engine rebuilds the world, so a stale
-        // vtable pointer from a previous save-load can never satisfy a lookup.
-        static DMK::rtti::PointerTableCache s_ccc_vt;
-        static constexpr std::string_view ccc_name = ".?AVClientCharacterControlActorComponent@pa@@";
-
-        const auto ccc_addr = CDCore::find_component_for_equipslot(a1, ccc_name, s_ccc_vt);
+        const auto ccc_addr = CDCore::char_control_component_for_equipslot(a1);
         if (!DMK::memory::is_plausible_ptr(DMK::Address{ccc_addr}))
             return false;
 

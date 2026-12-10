@@ -1,5 +1,4 @@
-## [Title for next release]
+## Crimson Desert 2.07.00 support
 
-- New feature
-- Bug fix
-- Improvement
+- Updated the mod to work with Crimson Desert version 2.07.00
+- Fixed Damiane and Oongka no longer being recognized, so their gear stayed visible
