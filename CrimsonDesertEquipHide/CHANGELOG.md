@@ -2,6 +2,10 @@
 
 All notable changes to the CrimsonDesertEquipHide mod will be documented in this file.
 
+## [0.13.0] - Crimson Desert 2.07.00 support
+
+- Updated the mod to work with Crimson Desert version 2.07.00
+
 ## [0.12.1] - Hidden gear no longer casts ray-traced shadows
 
 - Fixed hidden weapons, bows and shields still casting shadows when the game's ray tracing is on
@@ -333,6 +337,7 @@ All notable changes to the CrimsonDesertEquipHide mod will be documented in this
 - Customizable part lists per category via INI configuration
 - Configurable init delay and log level
 
+[0.13.0]: https://github.com/tkhquang/CrimsonDesertTools/releases/tag/equip-hide/v0.13.0
 [0.12.1]: https://github.com/tkhquang/CrimsonDesertTools/releases/tag/equip-hide/v0.12.1
 [0.12.0]: https://github.com/tkhquang/CrimsonDesertTools/releases/tag/equip-hide/v0.12.0
 [0.11.0]: https://github.com/tkhquang/CrimsonDesertTools/releases/tag/equip-hide/v0.11.0
