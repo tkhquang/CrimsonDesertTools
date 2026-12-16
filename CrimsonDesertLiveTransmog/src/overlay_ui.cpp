@@ -68,60 +68,66 @@ namespace Transmog
     namespace
     {
 
-        // All ImGui widget calls for the transmog UI. Called by both the ReShade tab callback and the standalone window
-        // wrapper.
+        // ReShade's 19250 compatibility table can return a converted partial copy of ImGuiStyle. Push only the
+        // spacing, padding, and rounding vars the tab needs through the SDK so the host applies and restores them
+        // on its real style.
+        class LocaleFontScope
+        {
+        public:
+            explicit LocaleFontScope(OverlayFont font) noexcept
+            {
+                const bool scaled = s_ui_scale > 0.0f && s_ui_scale != 1.0f;
+                const float scale = s_ui_scale > 0.0f ? s_ui_scale : 1.0f;
+                if (scaled)
+                {
+                    const auto &style = ImGui::GetStyle();
+                    const auto push_vec2 = [this, scale](ImGuiStyleVar var, ImVec2 value) noexcept -> void
+                    {
+                        ImGui::PushStyleVar(var, ImVec2(value.x * scale, value.y * scale));
+                        ++m_style_count;
+                    };
+                    const auto push_float = [this, scale](ImGuiStyleVar var, float value) noexcept -> void
+                    {
+                        ImGui::PushStyleVar(var, value * scale);
+                        ++m_style_count;
+                    };
+                    push_vec2(ImGuiStyleVar_WindowPadding, style.WindowPadding);
+                    push_vec2(ImGuiStyleVar_FramePadding, style.FramePadding);
+                    push_vec2(ImGuiStyleVar_ItemSpacing, style.ItemSpacing);
+                    push_vec2(ImGuiStyleVar_ItemInnerSpacing, style.ItemInnerSpacing);
+                    push_vec2(ImGuiStyleVar_CellPadding, style.CellPadding);
+                    push_float(ImGuiStyleVar_IndentSpacing, style.IndentSpacing);
+                    push_float(ImGuiStyleVar_ScrollbarSize, style.ScrollbarSize);
+                    push_float(ImGuiStyleVar_GrabMinSize, style.GrabMinSize);
+                    push_float(ImGuiStyleVar_FrameRounding, style.FrameRounding);
+                    push_float(ImGuiStyleVar_GrabRounding, style.GrabRounding);
+                }
+                m_pushed = font.font != nullptr || scaled;
+                if (m_pushed)
+                    ImGui::PushFont(static_cast<ImFont *>(font.font), font.size_px * scale);
+            }
+
+            ~LocaleFontScope() noexcept
+            {
+                if (m_pushed)
+                    ImGui::PopFont();
+                if (m_style_count != 0)
+                    ImGui::PopStyleVar(m_style_count);
+            }
+
+            LocaleFontScope(const LocaleFontScope &) = delete;
+            LocaleFontScope &operator=(const LocaleFontScope &) = delete;
+            LocaleFontScope(LocaleFontScope &&) = delete;
+            LocaleFontScope &operator=(LocaleFontScope &&) = delete;
+
+        private:
+            bool m_pushed = false;
+            int m_style_count = 0;
+        };
 
         static void draw_overlay_content()
         {
-            using namespace Transmog;
-
-            // Draw this mod's content with the font built for the selected locale, scoped to this mod's widgets
-            // so the host's UI keeps its own. Validate BEFORE the push: the host clears its atlas on any font,
-            // language or resolution change, ImFontAtlas::Clear deletes every font in it, and pushing a freed
-            // pointer hangs the game. The combo revalidates too, but it runs inside the scope this push opens.
-            if (s_host_locale_font != nullptr)
-            {
-                overlay_font::ForeignAtlas host;
-                host.atlas = ImGui::GetIO().Fonts;
-                if (!overlay_font::host_font_is_live(host, s_host_locale_font))
-                    invalidate_host_font_cache();
-            }
-
-            struct LocaleFontScope
-            {
-                bool pushed;
-                // Full copy of the host style, restored on exit. ScaleAllSizes is cumulative, so scaling in place
-                // without a restore would shrink or grow the overlay a little more on every frame.
-                ImGuiStyle style_backup;
-                bool style_scaled;
-
-                explicit LocaleFontScope(void *font) noexcept
-                    : pushed(font != nullptr), style_backup(ImGui::GetStyle()),
-                      style_scaled(s_ui_scale > 0.0f && s_ui_scale != 1.0f)
-                {
-                    // Scale padding and spacing with the font. Without it a 0.5x font sits in full-size rows and a
-                    // 2.0x font is cramped, because these sizes are independent of the font size.
-                    if (style_scaled)
-                        overlay_font::scale_style_sizes(&ImGui::GetStyle(), s_ui_scale);
-                    if (!pushed)
-                        return;
-                    // Resolve the size explicitly rather than passing 0. Passing 0 defers to Style.FontSizeBase,
-                    // which the host rewrites every frame and leaves at 0 when its config is unset. ImGui then
-                    // falls back per font, and its 20px default does not match the host font's 13px, which
-                    // resizes the tab on every locale switch. The scale multiplies the pushed size rather than
-                    // FontGlobalScale, so it moves this mod's tab without touching the host's own UI.
-                    ImGui::PushFont(static_cast<ImFont *>(font), s_host_locale_font_size * s_ui_scale);
-                }
-                ~LocaleFontScope()
-                {
-                    if (pushed)
-                        ImGui::PopFont();
-                    if (style_scaled)
-                        ImGui::GetStyle() = style_backup;
-                }
-                LocaleFontScope(const LocaleFontScope &) = delete;
-                LocaleFontScope &operator=(const LocaleFontScope &) = delete;
-            } const locale_font_scope{s_host_locale_font};
+            const LocaleFontScope locale_font_scope{prepare_overlay_font()};
 
             // Drive every slot's reinit state machine forward. Cheap when every slot is Idle (just atomic loads).
             Transmog::color_override::reinit::tick();
@@ -753,6 +759,14 @@ namespace Transmog
     {
         if (!reshade::register_addon(hModule))
             return false;
+        const char *const version = ImGui::GetVersion();
+        if (overlay_font::atlas_api_for(version) == nullptr)
+        {
+            DMK::log().warning(
+                "[overlay] No font adapter for ImGui {}, using the ReShade font",
+                version != nullptr ? version : "unknown"
+            );
+        }
         reshade::register_overlay("Transmog", &draw_reshade_overlay);
         s_reshade_module = hModule;
         s_reshade_active = true;

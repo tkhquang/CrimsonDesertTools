@@ -1,6 +1,7 @@
 #ifndef TRANSMOG_OVERLAY_FONT_HPP
 #define TRANSMOG_OVERLAY_FONT_HPP
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -59,54 +60,54 @@ namespace Transmog::overlay_font
         /// The host's `ImFontAtlas *`.
         void *atlas = nullptr;
         /// The host's `ImGuiMemAllocFunc`.
-        void *alloc_fn = nullptr;
+        void *(*alloc_fn)(std::size_t, void *) = nullptr;
         /// The host's `ImGuiMemFreeFunc`.
-        void *free_fn = nullptr;
+        void (*free_fn)(void *, void *) = nullptr;
         /// User data the host's allocator pair expects.
         void *alloc_user = nullptr;
     };
 
     /**
-     * @brief Add a font covering @p locale_tag to an atlas another module owns.
+     * @brief Version-specific operations on a host ImFontAtlas and its ImFont pointers.
+     * @details ReShade translates widget calls across ImGui versions, but passes raw ImFontAtlas and ImFont
+     *          pointers through unchanged. Only code compiled against the host's exact ImGui version may dereference
+     *          them.
+     */
+    struct AtlasApi
+    {
+        /// ImGui version string this adapter matches (for example "1.92.5" or "1.93.1").
+        const char *version = nullptr;
+        /// Returns true when @p font is currently registered in @p atlas.
+        bool (*contains)(const void *atlas, const void *font) noexcept = nullptr;
+        /// Returns @p font's legacy rasterization size in pixels, or 0 when null.
+        float (*legacy_size)(const void *font) noexcept = nullptr;
+        /// Loads @p path into @p host's atlas at @p size_px, optionally merging into @p merge_into.
+        void *(*add_file)(const ForeignAtlas &host, const char *path, float size_px, void *merge_into) = nullptr;
+    };
+
+    /**
+     * @brief Selects the atlas adapter matching a runtime ImGui version string.
+     * @param version Runtime string reported by `ImGui::GetVersion()`, or nullptr.
+     * @return Matching adapter, or nullptr for unrecognized versions (callers must keep the host font).
+     */
+    [[nodiscard]] const AtlasApi *atlas_api_for(const char *version) noexcept;
+
+    /**
+     * @brief Add a font covering both locales to the host's atlas.
      * @return The new `ImFont *` as an opaque pointer, or nullptr. Push it around this mod's own widgets.
-     *
-     * @details This is how the ReShade overlay gains CJK coverage without a restart. ReShade exports no font API,
-     *          but it does expose its atlas through `ImGui::GetIO()`, and this module links its own ImGui built from
-     *          the tag the addon function table pins, so the struct layout matches. ReShade also sets
-     *          `ImGuiBackendFlags_RendererHasTextures`, so ImGui never locks the atlas and rasterizes the new glyphs
-     *          on demand.
-     *
-     *          The merged source inherits the destination font's reference size, so the overlay does not change size.
      *
      * @warning The host frees this font data with its own allocator when it clears the atlas, so the call first
      *          points this module's ImGui at the host allocator. A mismatched pair corrupts the heap.
      * @note The host may clear its atlas at any time, which drops the merged font. Callers must detect the loss and
      *       call again rather than assume one call is permanent.
      */
-    [[nodiscard]] void *
-    add_host_font(const ForeignAtlas &target, std::string_view names_locale, std::string_view ui_locale, float size_px);
-
-    /**
-     * @brief Check that a font this mod added is still present in the host atlas.
-     * @return false once the host has cleared its atlas, which destroys every font in it.
-     * @details The host rebuilds its atlas on its own schedule, and `ImFontAtlas::Clear` deletes the fonts. A cached
-     *          pointer is dangling from that moment, so callers must re-check before every use rather than assume
-     *          one successful add lasts the session.
-     */
-    [[nodiscard]] bool host_font_is_live(const ForeignAtlas &target, void *font) noexcept;
-
-    /**
-     * @brief Scale every size in an `ImGuiStyle` by @p factor.
-     * @param style The host's `ImGuiStyle *`.
-     *
-     * @details Padding, spacing, rounding and border sizes are independent of font size, so scaling the font alone
-     *          leaves a small font stranded in full-size rows and a large one cramped. `ImGuiStyle::ScaleAllSizes`
-     *          is not in the ReShade addon function table, so the call lives here where the real ImGui is linked.
-     *
-     * @warning It mutates the host's live style. The caller must restore a by-value copy afterwards, because the
-     *          scaling is cumulative and would compound every frame.
-     */
-    void scale_style_sizes(void *style, float factor) noexcept;
+    [[nodiscard]] void *add_host_font(
+        const AtlasApi &api,
+        const ForeignAtlas &target,
+        std::string_view names_locale,
+        std::string_view ui_locale,
+        float size_px
+    );
 
     /// File name of the base font in use, or "built-in" when no file resolved. Diagnostic only.
     [[nodiscard]] std::string base_font_name();
