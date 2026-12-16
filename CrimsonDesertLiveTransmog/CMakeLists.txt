@@ -60,6 +60,20 @@ target_include_directories(imgui_lib PUBLIC
 )
 target_compile_options(imgui_lib PRIVATE /W0)
 
+# ReShade 6.9 still serves the 19250 widget table, but its atlas belongs to ImGui 1.93.1.
+# Give the matching font code module linkage so it cannot replace standalone ImGui symbols.
+FetchContent_Declare(
+    imgui_19310
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG        v1.93.1-docking
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(imgui_19310)
+add_library(imgui_font_19310 STATIC)
+target_sources(imgui_font_19310 PUBLIC FILE_SET CXX_MODULES FILES src/imgui_font_19310.ixx)
+target_include_directories(imgui_font_19310 PRIVATE ${imgui_19310_SOURCE_DIR})
+target_compile_options(imgui_font_19310 PRIVATE /Gy /Gw)
+
 # CrimsonDesertCore, the monorepo sibling shared library.
 #
 # Core owns DetourModKit as its own submodule and re-exports it through a PUBLIC link, so this target gets the
@@ -254,6 +268,7 @@ endif()
         CrimsonDesertCore::core
         nlohmann_json::nlohmann_json
         imgui_lib
+        imgui_font_19310
         d3d11
         dxgi
         dwmapi
@@ -349,6 +364,7 @@ else() # TRANSMOG_DEV_BUILD=OFF
         CrimsonDesertCore::core
         nlohmann_json::nlohmann_json
         imgui_lib
+        imgui_font_19310
         d3d11
         dxgi
         dwmapi
@@ -396,3 +412,9 @@ else() # TRANSMOG_DEV_BUILD=OFF
     message(STATUS "  Targets:")
     message(STATUS "    - ${PROJECT_NAME}-ASI      -> CrimsonDesertLiveTransmog.asi (via post-build copy)")
 endif() # TRANSMOG_DEV_BUILD
+
+option(TRANSMOG_BUILD_TESTS "Build headless overlay regression tests" OFF)
+if(TRANSMOG_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

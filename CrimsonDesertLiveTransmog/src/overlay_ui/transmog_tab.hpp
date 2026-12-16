@@ -14,11 +14,18 @@
 namespace Transmog
 {
     /**
-     * @brief Forget every font this mod added to the host atlas.
-     * @details Call it once the host has cleared its atlas. Every cached pointer is dangling from that moment, and
-     *          pushing one hangs the game.
+     * @brief Font and base pixel size to push around the Transmog tab for the current frame.
      */
-    void invalidate_host_font_cache();
+    struct OverlayFont
+    {
+        /// Opaque host ImFont pointer, or nullptr to keep the current host font.
+        void *font = nullptr;
+        /// Base pixel size to push before applying the tab UI scale.
+        float size_px = 0.0f;
+    };
+
+    /// Resolves and validates the tab font before pushing it, while the host font is still current.
+    [[nodiscard]] OverlayFont prepare_overlay_font();
 
     class PresetManager;
 

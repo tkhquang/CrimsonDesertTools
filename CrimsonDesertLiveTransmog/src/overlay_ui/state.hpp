@@ -23,19 +23,6 @@
 namespace Transmog
 {
     /**
-     * @brief Font this mod added to the HOST atlas so its own widgets can draw the selected locale, as `ImFont *`.
-     *
-     * @details One font for EVERY locale, not only the scripted ones, so the tab keeps one set of metrics across a
-     *          switch. Null only while none has resolved, or after the host cleared its atlas. The overlay pushes it
-     *          around this mod's content only, which leaves the host's own UI on the host's font. It is a `void *`
-     *          so this header stays free of the ImGui headers.
-     */
-    inline void *s_host_locale_font = nullptr;
-
-    /// Size `s_host_locale_font` was rasterized at. The overlay pushes exactly this, never ImGui's size fallback.
-    inline float s_host_locale_font_size = 0.0f;
-
-    /**
      * @brief Window title for the standalone host wrapper.
      * @details The ### separator gives ImGui a stable id, so a later change to the visible title keeps window state.
      */
@@ -56,12 +43,7 @@ namespace Transmog
      */
     inline bool s_standalone_mode = false;
 
-    /**
-     * @brief Session-only UI-scale multiplier on top of the init-time auto-DPI scale.
-     * @details dx_overlay.cpp owns the auto-DPI scale. A value of 1.0 means no override, and the user picks 1.25,
-     *          1.5 and so on from the header combo. Only the standalone overlay reads this, because ReShade does its
-     *          own scaling. Nothing persists it, so the user re-picks on the next launch.
-     */
+    /// Persisted tab scale, on top of the host's resolution scale in either overlay mode.
     inline float s_ui_scale = 1.0f;
 
     /**

@@ -335,7 +335,7 @@ If you encounter issues:
 ### Prerequisites
 
 - [Visual Studio 2022](https://visualstudio.microsoft.com/) (MSVC with C++23 support)
-- [CMake](https://cmake.org/) (3.25 or newer)
+- [CMake](https://cmake.org/) (3.28 or newer)
 - Git (to fetch submodules)
 
 ### Release Build

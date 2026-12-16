@@ -9,12 +9,16 @@
 #include <imgui.h>
 #pragma warning(pop)
 
+#include "overlay_font_atlas.hpp"
+
 #include <Windows.h>
 
 #include <array>
 #include <atomic>
 #include <filesystem>
 #include <mutex>
+
+import transmog.imgui_font_19310;
 
 namespace Transmog::overlay_font
 {
@@ -187,28 +191,24 @@ namespace Transmog::overlay_font
         logger.warning("[font] no system font resolved; non-Latin item names will not render");
     }
 
-    bool host_font_is_live(const ForeignAtlas &target, void *font) noexcept
+    const AtlasApi *atlas_api_for(const char *version) noexcept
     {
-        if (target.atlas == nullptr || font == nullptr)
-            return false;
-        const auto *const atlas = static_cast<const ImFontAtlas *>(target.atlas);
-        for (const ImFont *const candidate : atlas->Fonts)
-        {
-            if (candidate == font)
-                return true;
-        }
-        return false;
+        if (version == nullptr)
+            return nullptr;
+        const std::string_view runtime{version};
+        if (runtime == atlas_api.version)
+            return &atlas_api;
+        const auto &reshade_69 = atlas_api_19310();
+        return runtime == reshade_69.version ? &reshade_69 : nullptr;
     }
 
-    void scale_style_sizes(void *style, float factor) noexcept
-    {
-        if (style == nullptr || factor <= 0.0f)
-            return;
-        static_cast<ImGuiStyle *>(style)->ScaleAllSizes(factor);
-    }
-
-    void *
-    add_host_font(const ForeignAtlas &target, std::string_view names_locale, std::string_view ui_locale, float size_px)
+    void *add_host_font(
+        const AtlasApi &api,
+        const ForeignAtlas &target,
+        std::string_view names_locale,
+        std::string_view ui_locale,
+        float size_px
+    )
     {
         auto &logger = DMK::log();
         if (target.atlas == nullptr || size_px <= 0.0f)
@@ -231,36 +231,10 @@ namespace Transmog::overlay_font
             return nullptr;
         }
 
-        // An atlas with no font at all is a host that has not finished building one. A live frame always has one,
-        // so this only fires on a caller outside the draw path, where adding is premature.
-        auto *const atlas = static_cast<ImFontAtlas *>(target.atlas);
-        if (atlas->Fonts.Size == 0)
-        {
-            logger.warning("[font] the host atlas carries no font yet");
-            return nullptr;
-        }
-
-        // Point this module's ImGui at the host allocator BEFORE the load. AddFont copies the font data with
-        // IM_ALLOC here, and the host releases it with its own IM_FREE when it clears the atlas.
-        if (target.alloc_fn != nullptr && target.free_fn != nullptr)
-        {
-            ImGui::SetAllocatorFunctions(
-                reinterpret_cast<ImGuiMemAllocFunc>(target.alloc_fn),
-                reinterpret_cast<ImGuiMemFreeFunc>(target.free_fn),
-                target.alloc_user
-            );
-        }
-
-        // A font of this mod's own, never a merge into the host's. ImGui clears a font's baked data, including its
-        // cache of absent glyphs, only when MergeMode is false: see ImFontAtlasFontSourceAddToFont. A source merged
-        // into the host's already-baked font is therefore never consulted for a codepoint it had recorded as
-        // missing, which is every glyph this mod needs. Merging into a font created in the same call has no such
-        // cache to defeat, because both sources land before the first bake.
-        ImFontConfig cfg;
-        cfg.PixelSnapH = true;
-        cfg.SizePixels = size_px;
+        // Build a fresh font and merge all sources before its first bake. A later merge into the
+        // current host font can leave missing glyphs cached.
         const std::string base_utf8 = to_utf8(base);
-        ImFont *const font = atlas->AddFontFromFileTTF(base_utf8.c_str(), size_px, &cfg);
+        void *const font = api.add_file(target, base_utf8.c_str(), size_px, nullptr);
         if (font == nullptr)
         {
             logger.warning("[font] base '{}' failed to load into the host atlas", base_utf8);
@@ -287,13 +261,8 @@ namespace Transmog::overlay_font
             if (script == base || script == already_merged)
                 continue;
 
-            ImFontConfig merge_cfg;
-            merge_cfg.PixelSnapH = true;
-            merge_cfg.SizePixels = size_px;
-            merge_cfg.MergeMode = true;
-            merge_cfg.DstFont = font;
             const std::string script_utf8 = to_utf8(script);
-            if (atlas->AddFontFromFileTTF(script_utf8.c_str(), size_px, &merge_cfg) == nullptr)
+            if (api.add_file(target, script_utf8.c_str(), size_px, font) == nullptr)
             {
                 logger.warning("[font] script '{}' failed to merge", script_utf8);
                 continue;

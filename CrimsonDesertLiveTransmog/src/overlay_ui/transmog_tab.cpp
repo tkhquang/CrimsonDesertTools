@@ -51,8 +51,10 @@ namespace Transmog
      */
     inline constexpr float BITMAP_TO_TTF_SIZE_RATIO = 1.2f;
 
-    /// Locale whose glyphs the live font cannot draw, refreshed each frame by ensure_host_font(). Empty when
-    /// every glyph on screen renders.
+    /**
+     * @brief Locale whose glyphs the live font cannot draw, refreshed each frame by prepare_overlay_font().
+     * @details Empty when every glyph on screen renders.
+     */
     static std::string s_font_missing_locale;
     /**
      * @brief Fonts this mod added to the host atlas, keyed by the "names|ui" locale pair they were built for.
@@ -63,12 +65,6 @@ namespace Transmog
      *          system font does not retry every frame.
      */
     static std::map<std::string, void *> s_host_fonts;
-    /**
-     * @brief Host base size measured BEFORE this mod pushed a font of its own, so the measurement stays honest.
-     * @details Measuring every frame reads back this mod's own pushed, already-scaled font and rescales it, which
-     *          compounds toward zero within a second. Measure once while the host's font is still current, and reset
-     *          only when the host clears its atlas and the measurement could legitimately have changed.
-     */
     static float s_host_base_size = 0.0f;
     /// Font-config generation the cached fonts were built against, so an INI reload rebuilds them.
     static unsigned s_font_config_generation = 0;
@@ -183,15 +179,6 @@ namespace Transmog
             .keep_search_text = s_keep_search_text,
             .preset_rows = s_preset_rows,
         });
-    }
-
-    void invalidate_host_font_cache()
-    {
-        s_host_fonts.clear();
-        s_host_locale_font = nullptr;
-        s_host_locale_font_size = 0.0f;
-        // The host may have switched to a different font, so the next measurement must be taken fresh.
-        s_host_base_size = 0.0f;
     }
 
     /**
@@ -398,18 +385,40 @@ namespace Transmog
         }
     }
 
-    /**
-     * @brief Gives this mod's widgets their own font, for whatever locale is in effect.
-     *
-     * @details Kept apart from the locale combo above, and called whether or not that combo exists. Which optional
-     *          data files an install carries must not change how the interface is laid out, and the combo appears
-     *          only once the language pack has loaded. Without this call a pack-less install would draw with the
-     *          host's own font, ImGui's built-in 13px ProggyClean under ReShade: a narrower, smaller, MONOSPACE
-     *          face that shrinks the tab and clips text tuned against a proportional one.
-     */
-    static void ensure_host_font()
+    OverlayFont prepare_overlay_font()
     {
+        load_ui_prefs_once();
         s_font_missing_locale.clear();
+
+        // ReShade can serve our 1.92.5 function table on top of a different ImGui. GetVersion reports
+        // the actual runtime. An unknown version can still draw the tab through the public widget API.
+        const auto *api = overlay_font::atlas_api_for(ImGui::GetVersion());
+        const float host_size = ImGui::GetStyle().FontSizeBase;
+        const OverlayFont fallback{nullptr, host_size > 0.0f ? host_size : PROGGY_CLEAN_SIZE_PX};
+        if (api == nullptr)
+            return fallback;
+
+        overlay_font::ForeignAtlas host;
+        host.atlas = ImGui::GetIO().Fonts;
+        if (host.atlas == nullptr)
+            return fallback;
+
+        // A font/language/resolution change may have cleared the atlas since the last frame. Check
+        // membership before reusing any pointer, including the one about to be pushed.
+        const unsigned generation = overlay_font::config_generation();
+        const auto probe = std::find_if(
+            s_host_fonts.begin(),
+            s_host_fonts.end(),
+            [](const auto &entry) { return entry.second != nullptr; }
+        );
+        if (generation != s_font_config_generation ||
+            (probe != s_host_fonts.end() && !api->contains(host.atlas, probe->second)))
+        {
+            s_font_config_generation = generation;
+            s_host_fonts.clear();
+            s_host_base_size = 0.0f;
+        }
+
         auto &pm = PresetManager::instance();
         // The combo's selection when there is one, the saved preference otherwise. With no pack at all this
         // is simply the default locale, and the point is only to get THIS mod's base font pushed.
@@ -424,92 +433,36 @@ namespace Transmog
         const char32_t names_probe = overlay_font::script_probe_codepoint(names_locale);
         const char32_t ui_probe = overlay_font::script_probe_codepoint(ui_locale);
 
-        // One mechanism for BOTH overlay modes: build one font carrying base and script together, then push it.
-        // Merging into an already-baked font does NOT work: ImFontAtlasFontSourceAddToFont clears the absent-glyph
-        // cache only when MergeMode is false, so a late source is never consulted for the missing codepoints.
-        // An INI reload that changed FontPath invalidates everything built against the old value.
-        if (const unsigned generation = overlay_font::config_generation(); generation != s_font_config_generation)
-        {
-            s_font_config_generation = generation;
-            invalidate_host_font_cache();
-        }
-
-        // Measure the host exactly once, while its own font is still the current one. Style.FontSizeBase is
-        // rewritten by the host every frame from its own config and sits at 0 when that config is unset, at
-        // which point ImGui falls back per font, and its 20px default for a sizeless TTF differs from the
-        // host font's 13px.
-        if (s_host_base_size <= 0.0f && s_host_locale_font == nullptr)
+        if (s_host_base_size <= 0.0f)
         {
             ImFont *const current = ImGui::GetFont();
-            float measured = ImGui::GetStyle().FontSizeBase;
+            float measured = host_size > 0.0f ? host_size : api->legacy_size(current);
             if (measured <= 0.0f)
-            {
-                measured =
-                    (current != nullptr && current->LegacySize > 0.0f) ? current->LegacySize : PROGGY_CLEAN_SIZE_PX;
-            }
+                measured = PROGGY_CLEAN_SIZE_PX;
             // U+0141 sits in Latin Extended-A, which the built-in bitmap font lacks and every candidate TTF
             // has, so it identifies which kind of face the host is drawing with.
             if (current == nullptr || !current->IsGlyphInFont(static_cast<ImWchar>(0x0141)))
                 measured *= BITMAP_TO_TTF_SIZE_RATIO;
             s_host_base_size = measured;
         }
-        const float size_px = s_host_base_size > 0.0f ? s_host_base_size : PROGGY_CLEAN_SIZE_PX;
-        // ReShade owns the atlas but never locks it: it sets ImGuiBackendFlags_RendererHasTextures, so ImGui
-        // leaves the atlas writable and rasterizes new glyphs on demand. Give this mod's widgets their own font
-        // in that atlas, which fixes the display with no restart and no ReShade setting touched.
-        overlay_font::ForeignAtlas host;
-        host.atlas = ImGui::GetIO().Fonts;
-        ImGui::GetAllocatorFunctions(
-            reinterpret_cast<ImGuiMemAllocFunc *>(&host.alloc_fn),
-            reinterpret_cast<ImGuiMemFreeFunc *>(&host.free_fn),
-            &host.alloc_user
-        );
-
-        // Drop every cached font once the host has cleared its atlas, because each pointer is dangling from that
-        // moment. Any LIVE entry proves the generation, so one probe settles the whole cache. A null entry records a
-        // failed add and proves nothing, so skip past those rather than let one suppress the check.
-        const auto probe = std::find_if(
-            s_host_fonts.begin(),
-            s_host_fonts.end(),
-            [](const auto &entry) { return entry.second != nullptr; }
-        );
-        if (probe != s_host_fonts.end() && !overlay_font::host_font_is_live(host, probe->second))
+        auto [it, inserted] = s_host_fonts.try_emplace(cache_key, nullptr);
+        if (inserted)
         {
-            s_host_fonts.clear();
-            s_host_locale_font = nullptr;
-        }
-
-        // Build one for EVERY locale, not only the scripted ones. A tab that borrows the host font for
-        // English and this mod's font for Chinese changes apparent size on each switch, because two fonts at
-        // one pixel size do not occupy the same space.
-        auto it = s_host_fonts.find(cache_key);
-        if (it == s_host_fonts.end())
-        {
-            // Cache the result even on failure, so one missing font does not retry every frame. Reusing the
-            // cache also stops a repeated locale switch from appending a fresh font to the host atlas each time.
-            it = s_host_fonts.emplace(cache_key, overlay_font::add_host_font(host, names_locale, ui_locale, size_px))
-                     .first;
+            ImGui::GetAllocatorFunctions(&host.alloc_fn, &host.free_fn, &host.alloc_user);
+            it->second = overlay_font::add_host_font(*api, host, names_locale, ui_locale, s_host_base_size);
             if (it->second != nullptr)
             {
-                s_host_locale_font = it->second;
-                s_host_locale_font_size = size_px;
-                // Bound from the NEXT frame, never the one that created it. Both combos relabel against it too:
-                // an endonym that fell back to its bare tag may be drawable now.
+                // Relabel both combos now that more endonyms may be drawable.
                 s_choices.built = false;
                 s_choices_ui.built = false;
-                return;
             }
         }
-        s_host_locale_font = it->second;
-        if (s_host_locale_font != nullptr)
-        {
-            s_host_locale_font_size = size_px;
-            return; // this mod's own font covers the locale
-        }
-        if (names_probe == 0 && ui_probe == 0)
-            return; // nothing beyond Latin-1 was needed anyway
+        if (it->second != nullptr)
+            return {it->second, s_host_base_size};
 
-        s_font_missing_locale = (ui_probe != 0) ? ui_locale : names_locale;
+        if (names_probe != 0 || ui_probe != 0)
+            s_font_missing_locale = (ui_probe != 0) ? ui_locale : names_locale;
+        return fallback;
     }
 
     /// The warning marker for a locale the live font cannot draw, drawn beside the combo that chose it.
@@ -546,11 +499,7 @@ namespace Transmog
         ImGui::SameLine();
         ui_text_disabled("v%s", MOD_VERSION);
 
-        load_ui_prefs_once();
-
-        // Available in BOTH overlay modes. Standalone scales its own atlas through FontGlobalScale; under ReShade
-        // this mod pushes its own font, so the scale multiplies that pushed size and leaves ReShade's own UI alone.
-        // Persisted in presets.json.
+        // The scale applies only inside this tab and is persisted in presets.json.
         {
             // Continuous rather than a fixed ladder: the readable size depends on the display, the chosen font and
             // the host's own scale, and the right value often sits between two steps. Ctrl+click the slider to type
@@ -634,11 +583,8 @@ namespace Transmog
                 manual_clear();
         }
 
-        // ensure_host_font runs whether or not either combo drew, so a pack-less install gets the same face,
-        // and therefore the same layout, as one with the pack.
         draw_item_name_locale_combo();
         draw_interface_locale_combo();
-        ensure_host_font();
         draw_font_missing_marker();
 
         if (ImGui::Checkbox(lang::t("toggles.instant_apply", "Instant Apply"), &s_auto_apply))
