@@ -2,6 +2,13 @@
 
 All notable changes to the CrimsonDesertLiveTransmog mod will be documented in this file.
 
+## [0.21.0] - Support for more modded outfits
+
+- Find modded outfits with custom prefab names in the picker.
+- Use Exact to show custom prefabs for the selected equipment slot.
+- Keep each character's prefab selections when the list refreshes.
+- Update the item catalog and translations for game version 2.07.03.
+
 ## [0.20.1] - ReShade 6.9.0 compatibility fix
 
 - Fixed a crash when opening the Transmog tab on ReShade 6.9.0
@@ -375,6 +382,7 @@ All notable changes to the CrimsonDesertLiveTransmog mod will be documented in t
 - Modular code split: `transmog_apply` (apply/clear logic), `transmog_hooks` (VEC/BatchEquip callbacks), `transmog_worker` (debounce/load-detect/nametable threads), `shared_state` (cross-TU atomics)
 - Docs clarify ReShade is required for GUI; without it, users edit JSON manually via Capture hotkey
 
+[0.21.0]: https://github.com/tkhquang/CrimsonDesertTools/releases/tag/live-transmog/v0.21.0
 [0.20.1]: https://github.com/tkhquang/CrimsonDesertTools/releases/tag/live-transmog/v0.20.1
 [0.20.0]: https://github.com/tkhquang/CrimsonDesertTools/releases/tag/live-transmog/v0.20.0
 [0.19.0]: https://github.com/tkhquang/CrimsonDesertTools/releases/tag/live-transmog/v0.19.0
