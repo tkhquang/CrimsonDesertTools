@@ -91,13 +91,9 @@ namespace Transmog
         bool hide_variants = false;     // hide NPC variants (carrier items)
         bool hide_body_mismatch = true; // hide items whose body type does not
                                         // match the active character's
-        // Prefab-only mode. When true the picker hides the items list and its filters and shows ALL body-mesh
-        // prefabs across every slot, each labeled with its native slot. A pick applies to the prefab's native slot,
-        // which is not always the popup slot, so the user can browse the whole prefab catalog from any slot.
+        /// A prefab pick applies to the popup slot, even when the label names another slot.
         bool prefab_mode = false;
-        // Prefab-mode-only Exact filter. When true the prefab-mode list shows only prefabs whose derived slot
-        // (slot_for_prefab_name) matches the popup's slot category. On by default, so Helm's picker in prefab mode
-        // opens on Helm-family prefabs alone. Untick it to see the full cross-slot catalog.
+        /// Exact accepts the native slot family or any family that references a custom prefab.
         bool prefab_exact_filter = true;
         // Prefab-mode-only "keep open after pick" toggle. When true the picker stays open after a prefab commit, so
         // the user can try alternatives without a re-open. On by default for the cross-slot browser, because most
@@ -108,15 +104,7 @@ namespace Transmog
         std::uint16_t hover_pending_id = 0;
         std::uint16_t hover_applied_id = 0;
         std::int64_t hover_start_ms = 0;
-        // Prefab-mode mirror of the hover-apply debounce above, keyed by prefab name (cd_phm_* / cd_phw_*), because
-        // the prefab catalog carries no compact integer id. Only the Up/Down nav cursor (GUI buttons or arrow keys)
-        // feeds this debounce. Mouse hover stays unwired on purpose: a body-mesh preview fans out to a full
-        // multi-actor manual_apply, which is too disruptive to chain off casual cursor motion. The apply runs through
-        // commit_prefab_at(preview_only=true), so the popup survives the re-equips.
-        //
-        // The `hover*` spelling stays, rather than `nav*`, for cross-reading parity with the items-mode
-        // hover_pending_id/hover_applied_id/hover_start_ms above. Both serve the same debounce role. Only the trigger
-        // source differs: hover plus nav for items, nav alone for prefabs.
+        // Keyboard navigation can preview a prefab. A mouse pass must not trigger a full character refresh.
         std::string hover_pending_prefab;
         std::string hover_applied_prefab;
         std::int64_t hover_prefab_start_ms = 0;
@@ -126,9 +114,7 @@ namespace Transmog
         int nav_index = -1;
         int last_visible_count = 0;
         bool nav_moved = false; // true only on the frame a nav button was pressed
-        // A prefab pick from this slot's picker surfaces the prefab name on the slot button, so the UI reads
-        // "[prefab] cd_nhw_no_ub_20027" rather than the carrier item's display name. An empty string means no prefab
-        // pick. This is session-only, matching prefab-wrapper-swap selections, and nothing writes it to JSON.
+        /// The slot button shows the selected prefab in place of its carrier.
         std::string picked_prefab_name;
 
         // Snapshot of the slot's carrier state BEFORE the first prefab pick auto-borrowed Kliff's plate item. The

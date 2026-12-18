@@ -5,36 +5,20 @@
 
 #include <DetourModKit/hook.hpp>
 
+#include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
-// pws state-lifetime model
-// pws keeps three pieces of state, each with a different scope:
-//
-//   - s_sel_src_idx_per_char[N] / s_sel_tgt_idx_per_char[N] - session-scoped, ONE row per protagonist.
-//     The UI writes here
-//     through set_selection, mirrored from the active editing-view globals. The rows preserve uncommitted picks across
-//     editing-character switches, so a flip of the dropdown does not silently drop the outgoing character's picks.
-//
-//   - s_swap_map_per_char[3] / s_target_wrappers_per_char[3] - per-character apply-scoped. Each apply rebuilds ONLY the
-//     active character's bucket (s_active_char_idx - 1). The other two characters' buckets stay intact, so a pending
-//     teardown on a body that was applied to in an earlier pass can still find its installed target wrappers. The
-//     natpipe-hook consults the active character's bucket at install-time wrapper traversal to redirect src->tgt. The
-//     redirected wrapper is then materially installed, after which subsequent rendering reads it directly with no
-//     further hook involvement.
-//
-//     Per-character keying matters because protagonists can share carrier prefab names (e.g. Kliff and Oongka both
-//     default to `cd_phm_00_ub_00_0054` for Chest). A union of the rows into one map cross-talks one character's
-//     selection onto another character's body. Dispatch by s_active_char_idx keeps each body's install window resolving
-//     only its own row.
-//
-// Driving character: PresetManager::apply_to_state() primes s_active_char_idx with the editing-character idx. The next
-// apply build reads that idx to pick the right per-char bucket. See the "current_apply_owner" helper for the canonical
-// pin/flag derivation every site uses.
+// Each character owns a row of picks and a separate swap map. Two characters can share a carrier name
+// but select different targets. A body also needs its own map for teardown after another character applies.
+// Workers take the build mutex before the catalog mutex. The apply commit takes the swap map mutex before
+// the catalog mutex. A world reset takes the swap map mutex before the body map mutex.
 
 // Pointer-swap body-mesh override.
 //
@@ -45,10 +29,8 @@
 // of a name carries the same hash, so the engine can hand over any pool instance and the lookup still resolves. The
 // catalog and the engine draw from different pools, which is what pointer keying can never bridge.
 //
-// The wrapper for each StringInfo entry lives at `*(QWORD*)(entry + 0x10)`, and the entry carries the name hash at
-// `+0x08`. AnchorId::StringInfoRegistry resolves the registry the walk starts from. Wrapper layout: `+0x00` string
-// ptr, `+0x08` length, `+0x0C` name hash (0xFFFFFFFF when the engine left it unset, which falls back to hashing the
-// name), `+0x10` refcount.
+// Each StringInfo definition points to its wrapper at +0x10. The wrapper stores a string pointer at +0x00,
+// length at +0x08, hash at +0x0C and reference count at +0x10. An unset hash falls back to the name.
 //
 // Refcount handling: the `Target` wrapper is `_InterlockedIncrement`'d before substitution, so the destination's
 // eventual destruction-time decrement stays balanced. The `Source` wrapper keeps its leftover +1 from the pre-copy
@@ -203,159 +185,79 @@ namespace Transmog::prefab_wrapper_swap
      */
     void notify_apply_finished(const std::uint16_t (&itemIds)[5]);
 
-    // Per-slot dropdown catalog
-    //
-    // The catalog walks StringInfo with a broad body-mesh prefix ("cd_phm_00_") and classifies each matched entry
-    // into one of the 5 transmog slots by sub-prefix. Once populated, `slot_catalog(slot)` returns the per-slot
-    // vector sorted alphabetically by name - ready to feed an ImGui combo.
-    //
-    // The dropdown state (per-slot src/tgt index) lives in this module alongside `s_swap_map_per_char` /
-    // `s_target_wrappers_per_char` so `apply_selections_to_swap_map()` can rebuild the swap from selections in one
-    // place. No disk persistence - selections are session-scoped only.
-
     /**
-     * @brief One prefab the picker can select, with every wrapper instance known for its name.
+     * @brief One selectable prefab and the wrapper instances that share its name.
+     * @details The picker retains the catalog for the lifetime of each view. Game pointers belong to the world.
      */
     struct PrefabEntry
     {
-        /// Full prefab name, e.g. "cd_phm_00_hel_00_0395_c".
         std::string name;
-        /**
-         * @brief Every known wrapper instance for this prefab name.
-         * @details The first element is the canonical asset wrapper from StringInfo's entry+0x18 (pool 0x4104E*).
-         *          Later elements are parallel allocations the boot-time heap walk recovers, for example pool
-         *          0x4104A* partprefabdyeslot. The vector is empty when the prefab is present in the
-         *          AppearanceTableLoader catalog but not yet loaded into StringInfo, so no wrapper is resident.
-         */
+        /// Each published entry has at least one wrapper. The first serves as the swap target.
         std::vector<std::uintptr_t> wrappers;
-        /// Prefab name hash, read from entry+0x00 / metadata+0x10.
-        std::uint32_t hash{0};
-        /**
-         * @brief True when at least one usable wrapper is resident in StringInfo.
-         * @details A resident wrapper lets the engine render this prefab now, with no async load. When false the
-         *          picker can still show the entry, but a selection is best-effort and can need a force-load pass.
-         */
-        bool is_loaded{false};
+        /// Custom names inherit slot families from the equipment records that reference them.
+        std::bitset<SLOT_COUNT> equipment_slots{};
     };
 
-    // AppearanceTableLoader integration
-    //
-    // The PartPrefab table is a 252,480-entry container the engine builds at boot from .pappt parser output. Its
-    // loader instance lives at `[[ResMgr+0x40]+0x88]`, captured at game-init through AnchorId::LoaderRegistry. The
-    // container itself is `loader+8`.
-    //
-    // There is deliberately no per-name lookup against it here. A lookup backed by the engine's own primitive costs
-    // an AOB cascade to maintain and produces a value nothing consumes. `for_each_loader_prefab_name` below is the
-    // part with a real consumer, and the picker indexes its walk to answer per-name questions in-process. No INI keys
-    // in this module.
+    using PrefabCatalog = std::vector<PrefabEntry>;
 
     /**
-     * @brief Walk every entry in the AppearanceTableLoader registry singleton and invoke @p cb with each entry's
-     *        inline key c-string name.
-     *
-     * @param cb Visitor called once per entry. A null callback is a no-op.
-     * @details Unfiltered: it emits all ~15k entries including non-body-mesh families (`gimmick_*`, `collection_*`,
-     *          `cd_ex_*`, etc.) that the internal `enumerate_loader_registry_into_catalog` drops through its slot-tag
-     *          filter. Intended for diagnostic dumps, not for the live swap pipeline. No-op when the singleton is not
-     *          resolved yet.
+     * @brief Visit all loader names for the diagnostic dump, without the picker filters.
+     * @param visit Receives a view valid only for the call. An empty visitor skips the walk.
+     * @note Worker only. Visitor and allocation failures propagate to the dump worker.
      */
-    void for_each_loader_prefab_name(const std::function<void(std::string_view)> &cb) noexcept;
+    void for_each_loader_prefab_name(const std::function<void(std::string_view)> &visit);
 
     /**
-     * @brief Walk StringInfo with prefix "cd_" once and copy the matching entries into every slot's catalog vector.
-     *
-     * @return Total entries cataloged.
-     * @details Idempotent. Each catalog comes back sorted by name. Mutates no swap-map bucket and no activation
-     *          state. Safe to call from the UI thread.
+     * @brief Publish a sorted catalog and rebind all characters by name.
+     * @details The world worker collects native prefabs and custom equipment that the loader recognizes.
+     *          A failed scan leaves the previous snapshot intact.
      */
-    std::size_t populate_slot_catalogs() noexcept;
+    void populate_slot_catalogs() noexcept;
 
-    /// True after a successful populate_slot_catalogs.
+    /// Complete discovery if the world worker ran before the item table became available.
+    void on_item_catalog_ready() noexcept;
+
+    /// Return true once the world worker publishes a usable catalog.
     [[nodiscard]] bool is_catalog_populated() noexcept;
 
-    /**
-     * @brief Per-slot catalog, sorted by name.
-     *
-     * @param slot Slot whose catalog to read.
-     * @return An empty vector for a slot that is not populated yet, for example when the catalog walk did not run or
-     *         the slot has no matching prefabs in StringInfo.
-     */
-    [[nodiscard]] const std::vector<PrefabEntry> &slot_catalog(Transmog::TransmogSlot slot) noexcept;
+    /// Retain the sorted entries across a refresh, or return null before the first publication.
+    [[nodiscard]] std::shared_ptr<const PrefabCatalog> catalog_snapshot() noexcept;
 
-    /// Source selection index for @p slot. -1 means unset, 0..N-1 indexes the slot's catalog.
-    [[nodiscard]] int selection_src_index(Transmog::TransmogSlot slot) noexcept;
-    /// Target selection index for @p slot. -1 means unset, 0..N-1 indexes the slot's catalog.
-    [[nodiscard]] int selection_tgt_index(Transmog::TransmogSlot slot) noexcept;
-    /**
-     * @brief Write a slot's source and target selection, mirroring it into a character's per-character row.
-     *
-     * @param site Short caller tag, logged with the write at trace level. Diagnostic only: a poisoned per-character
-     *        row is only findable when the log names who wrote it.
-     * @param char_idx_for Bucket to mirror into, 1-based. Zero means whichever character is bound right now.
-     * @warning A caller that already knows which character it is writing for MUST pass @p char_idx_for. A read of the
-     *          bound character inside this function re-samples a global another thread can change mid-loop, so a
-     *          per-slot restore loop can start on one character's bucket and finish on another's.
-     */
-    void set_selection(
-        Transmog::TransmogSlot slot,
-        int src_idx,
-        int tgt_idx,
-        std::string_view site = "?",
-        std::uint32_t char_idx_for = 0
-    ) noexcept;
+    /// Return true if the bound character has a carrier for this slot.
+    [[nodiscard]] bool has_carrier_source(TransmogSlot slot) noexcept;
+
+    /// Retain the bound character's pick and its catalog, or return null for an empty slot.
+    [[nodiscard]] std::shared_ptr<const PrefabEntry> selected_prefab(TransmogSlot slot) noexcept;
 
     /**
-     * @brief Bind the writes done by `set_selection` to a specific protagonist row.
-     *
-     * @param idx 1=Kliff, 2=Damiane, 3=Oongka. Idx 0 disables per-char mirroring, used while the boot path runs
-     *        before PresetManager resolves the editing character.
-     * @details The same binding drives the active editing view exposed through selection_*_index.
-     *          `apply_selections_to_swap_map()` rebuilds `s_swap_map_per_char[ci]` from the bound
-     *          character's row alone.
-     *          The other characters' buckets stay intact, so a substitution picked on Damiane stays live in her
-     *          bucket while the UI shows Kliff. The natpipe-hook dispatches by `s_active_char_idx` to pick the right
-     *          bucket for the body currently under assembly.
+     * @brief Select a prefab by name for the bound character.
+     * @return False without a change if the character, slot or name is unavailable.
      */
+    [[nodiscard]] bool select_prefab(TransmogSlot slot, std::string_view name) noexcept;
+
+    /// Clear the bound character's override and preserve the slot's carrier.
+    void clear_selection(TransmogSlot slot) noexcept;
+
+    /**
+     * @brief Resolve one preset against one catalog snapshot. Empty or unknown names clear their slots.
+     * @param character One-based character index from the preset. A concurrent character switch cannot redirect it.
+     * @param names Prefab names in slot order.
+     */
+    void restore_selections(std::uint32_t character, const std::array<std::string_view, SLOT_COUNT> &names) noexcept;
+
+    /// Bind the picker and the apply path to a character. Zero removes the current association.
     void set_active_char_idx(std::uint32_t idx) noexcept;
 
-    /**
-     * @brief Drop every buffered per-char selection row.
-     *
-     * @details Called from the save-load wipe paths so the next world starts with empty rows, because every fake from
-     *          the prior arena is gone.
-     */
+    /// Drop world-specific wrapper addresses. Keep picks until the preset restores them.
     void reset_per_char_state() noexcept;
 
     /**
-     * @brief Cross-slot adoption. Copy the PrefabEntry at @p from_slot's catalog index @p from_idx into @p into_slot's
-     *        catalog and select it there.
-     *
-     * @return The new tgt index on success, -1 on a bad slot or index.
-     * @details Deduped by name: when @p into_slot's catalog already has an entry with the same name, the existing
-     *          index is reused. Source selection on @p into_slot is left untouched.
-     *
-     *          The overlay's "Prefabs" cross-slot browse mode uses this so the user can apply, say, a 2H weapon
-     *          prefab onto the MainHand slot without an auto-route of the apply to the prefab's native slot. The
-     *          engine's record-copy hook is slot-agnostic. Correctness of the resulting render is the user's concern.
-     */
-    [[nodiscard]] int adopt_into_slot_and_select(
-        Transmog::TransmogSlot into_slot,
-        Transmog::TransmogSlot from_slot,
-        int from_idx
-    ) noexcept;
-
-    /**
-     * @brief Rebuild `s_swap_map_per_char[active-1]` from the bound character's per-slot selections.
-     *
-     * @return The count of slot pairs successfully bound.
-     * @details Reads pre-cached wrapper instances per name from the catalog (the boot-time heap walk merges parallel
-     *          pool allocations into PrefabEntry::wrappers) and runs a fresh, small heap re-walk over only the
-     *          selected source names (~1-2ms for at most 5 names) to pick up wrappers that the boot scan missed. Safe
-     *          to call when inactive - this only resolves, and it does NOT toggle activation.
+     * @brief Rebuild the bound character's swap map from explicit picks and item variants.
+     * @return The number of resolved slots, or zero if the character or catalog is unavailable.
      */
     [[nodiscard]] std::size_t apply_selections_to_swap_map() noexcept;
 
-    /// True if at least one slot has BOTH a src AND tgt selection set.
+    /// Return true if a carrier has a pick or an active item can supply a target.
     [[nodiscard]] bool has_any_selection() noexcept;
 
     /**

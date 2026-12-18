@@ -36,25 +36,26 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace Transmog
 {
 
-    bool draw_item_picker_popup(
+    PickerResult draw_item_picker_popup(
         const char *popup_id,
         SlotUIState &ui,
         Transmog::TransmogSlot slot_category,
         uint16_t &target_item_id,
         bool auto_apply,
-        std::size_t slot_idx,
-        int *out_prefab_idx
+        std::size_t slot_idx
     )
     {
-        bool committed = false;
+        auto result = PickerResult::NoChange;
         if (!ImGui::BeginPopup(popup_id))
-            return false;
+            return result;
 
         // Reset hover-debounce state on the first frame, so stale state from a previous open does not suppress or
         // prematurely fire an apply.
@@ -115,11 +116,7 @@ namespace Transmog
             ImGui::Checkbox(lang::t("picker.prefab_exact", "Exact##prefab_exact"), &ui.prefab_exact_filter);
             if (ImGui::IsItemHovered())
                 ui_tooltip(
-                    lang::t(
-                        "picker.prefab_exact.tip",
-                        "Limit the list to prefabs whose body-mesh family matches this slot. "
-                        "Untick to browse the full cross-slot catalog."
-                    )
+                    lang::t("picker.prefab_exact.tip", "Show prefabs for this slot. Clear Exact to search all slots.")
                 );
             ImGui::SameLine();
             ImGui::Checkbox(
@@ -213,26 +210,24 @@ namespace Transmog
                 ui.nav_moved = true;
             }
         }
-        // Prefabs toggle: only meaningful for slots that have a body-mesh carrier. The source comes from the slot's
-        // carrier item in carrier_defaults.hpp, resolved to a rig mesh at runtime. A slot with no carrier named there
-        // gets -1 from selection_src_index and the toggle is hidden - there is no point browsing prefabs from a slot
-        // that can never receive one. Force prefab_mode off for those slots so a pre-existing true value does not blank
-        // the popup.
+        // A prefab override needs a carrier on this character.
         {
-            const bool slot_has_carrier = (Transmog::prefab_wrapper_swap::selection_src_index(slot_category) >= 0);
-            if (slot_has_carrier)
+            if (prefab_wrapper_swap::has_carrier_source(slot_category))
             {
                 ImGui::SameLine();
                 // "Prefabs" stays English in every language: it is the term the asset names, the logs and the
                 // community all use, so a translated one would only break the connection to them.
-                ImGui::Checkbox("Prefabs##picker_prefab_mode", &ui.prefab_mode);
+                if (ImGui::Checkbox("Prefabs##picker_prefab_mode", &ui.prefab_mode))
+                {
+                    ui.nav_index = -1;
+                    ui.hover_start_ms = 0;
+                    ui.hover_prefab_start_ms = 0;
+                }
                 if (ImGui::IsItemHovered())
                     ui_tooltip(
                         lang::t(
                             "picker.prefabs_mode.tip",
-                            "Browse all body-mesh prefabs across every slot. "
-                            "The search bar filters across the merged prefab list. "
-                            "Picking applies to the prefab's native slot."
+                            "Search by prefab name. The selected prefab applies to this slot."
                         )
                     );
             }
@@ -269,7 +264,7 @@ namespace Transmog
             if (ImGui::Selectable(lang::t("picker.none_item", "(none - id 0)##picker_none"), selected, 0, ImVec2(0, 0)))
             {
                 target_item_id = 0;
-                committed = true;
+                result = PickerResult::Item;
                 ImGui::CloseCurrentPopup();
             }
             if (selected)
@@ -487,7 +482,7 @@ namespace Transmog
                 if (ImGui::Selectable(hidden_id, highlighted, 0, ImVec2(0, two_line_h)))
                 {
                     target_item_id = e.id;
-                    committed = true;
+                    result = PickerResult::Item;
                     ImGui::CloseCurrentPopup();
                 }
 
@@ -527,7 +522,7 @@ namespace Transmog
                     if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
                     {
                         target_item_id = e.id;
-                        committed = true;
+                        result = PickerResult::Item;
                         ImGui::CloseCurrentPopup();
                     }
                     // Feed nav target into hover-apply debounce so button navigation previews items when auto-apply is
@@ -572,44 +567,46 @@ namespace Transmog
             }
         }
 
-        // Body-Mesh Prefab section
-        //
-        // Mirrors the carrier picker but for raw body-mesh prefabs. Picking an entry here is equivalent to setting a
-        // body-mesh override on the slot: the engine still equips the player's actual carrier item, but the body-mesh
-        // hook substitutes the wrapper at apply time so the visible mesh becomes the chosen prefab. The source wrapper
-        // comes from the slot's INI source pair, that is the Kliff carrier defaults. A null out_prefab_idx means the
-        // caller wants no prefab section, so the whole block is skipped for it.
-        if (out_prefab_idx != nullptr)
+        // The item and prefab lists share the popup, search box and navigation controls.
         {
             namespace pws = Transmog::prefab_wrapper_swap;
 
             ImGui::Separator();
             if (ui.prefab_mode)
             {
-                // Cross-slot prefab browser
-                //
-                // Walks every TransmogSlot's catalog, applies the search filter, and labels each entry with its native
-                // slot. Clicking applies the prefab to its NATIVE slot (not the popup slot) - the popup is just an
-                // entry point for browsing the merged catalog. This way the user can pick any prefab from any slot's
-                // picker. After populate_slot_catalogs unified the per-slot vectors (every slot now holds the FULL
-                // prefab set), iterating every slot would push each prefab 20x with a meaningless [Type] tag. Iterate
-                // slot 0 only and derive the visual [Type] label per row from the prefab NAME, via
-                // slot_metadata.hpp's slot_for_prefab_name() substring/role classifier.
-                //
-                // Pass 1 builds a flat index of catalog positions matching the search filter; pass 2 manually clips to
-                // the visible scroll window (see manual virtualization comment below).
-                const auto &cat0 = pws::slot_catalog(static_cast<Transmog::TransmogSlot>(0));
-                const std::size_t cataloged_total = cat0.size();
+                // Multiple items can share one mesh. Prefer the popup family for both Exact and the label.
+                const auto slot_for_entry =
+                    [slot_category](const pws::PrefabEntry &entry) -> std::optional<TransmogSlot>
+                {
+                    if (entry.equipment_slots.none())
+                        return slot_for_prefab_name(entry.name);
+                    std::optional<TransmogSlot> first;
+                    for (std::size_t i = 0; i < SLOT_COUNT; ++i)
+                    {
+                        if (!entry.equipment_slots[i])
+                            continue;
+                        const auto slot = static_cast<TransmogSlot>(i);
+                        if (slots_share_prefab_family(slot, slot_category))
+                            return slot;
+                        if (!first)
+                            first = slot;
+                    }
+                    return first;
+                };
+                const auto snapshot = pws::catalog_snapshot();
+                const std::span<const pws::PrefabEntry> catalog =
+                    snapshot ? std::span{*snapshot} : std::span<const pws::PrefabEntry>{};
+                const auto cataloged_total = catalog.size();
 
                 static std::vector<std::uint32_t> s_prefab_flat;
                 s_prefab_flat.clear();
-                for (std::size_t pi = 0; pi < cat0.size(); ++pi)
+                for (std::size_t pi = 0; pi < catalog.size(); ++pi)
                 {
-                    if (!name_contains_ci(cat0[pi].name, ui.search_buf))
+                    if (!name_contains_ci(catalog[pi].name, ui.search_buf))
                         continue;
                     if (ui.prefab_exact_filter)
                     {
-                        auto derived = Transmog::slot_for_prefab_name(cat0[pi].name);
+                        const auto derived = slot_for_entry(catalog[pi]);
                         if (!derived.has_value() || !Transmog::slots_share_prefab_family(*derived, slot_category))
                             continue;
                     }
@@ -629,7 +626,7 @@ namespace Transmog
                         for (std::size_t i = 0; i < total_shown; ++i)
                         {
                             const auto pi = static_cast<std::size_t>(s_prefab_flat[i]);
-                            if (cat0[pi].name == ui.picked_prefab_name)
+                            if (catalog[pi].name == ui.picked_prefab_name)
                             {
                                 anchor_row = static_cast<int>(i);
                                 break;
@@ -659,12 +656,9 @@ namespace Transmog
                     ui_text_disabled(hdr);
                 }
 
-                // Derive a slot label from a prefab name. Substring-based via slot_for_prefab_name() so NPC families
-                // (cd_nhw_*, cd_nhm_*), other player roles (cd_pdm_*, cd_pgm_*, ...) and accessory families
-                // (cd_t0000_*) all classify correctly. See slot_metadata.hpp for the priority table.
-                auto label_for_prefab = [&](const std::string &name) -> const char *
+                auto label_for_prefab = [&](const pws::PrefabEntry &entry) -> const char *
                 {
-                    if (auto slot = Transmog::slot_for_prefab_name(name))
+                    if (auto slot = slot_for_entry(entry))
                         return Transmog::slot_meta(*slot).display_name;
                     return "?";
                 };
@@ -709,43 +703,25 @@ namespace Transmog
                 if (first_vis > total)
                     first_vis = total;
 
-                // Commit helper shared by mouse click, keyboard Enter, and nav-driven auto-apply. Returns true on a
-                // successful adopt. preview_only=true is the auto-apply path: it lets the caller run its full commit
-                // chain (pws::set_selection
-                // + force-carrier + manual_apply) but suppresses the popup
-                // close so the user can keep auditioning prefabs. Click /
-                // Enter pass preview_only=false and still honor KeepOpen.
-                auto commit_prefab_at = [&](std::size_t pi, bool preview_only = false) -> bool
+                // A refresh can move a row between draw and click. Resolve the name in the current catalog.
+                const auto commit_prefab_at = [&](std::size_t index, bool preview = false) -> bool
                 {
-                    // Per-slot catalogs were identical right after populate_slot_catalogs seeded them from the shared
-                    // StringInfo walk, but enumerate_loader_registry_into_catalog adds slot-specific NPC entries
-                    // (helm-only to Helm, chest-only to Chest, etc.) and re-sorts each slot independently. Indexing a
-                    // popup-slot selection by cat0's pi therefore points at a DIFFERENT prefab in the popup slot's
-                    // catalog and the row label drifts off the row the user actually clicked. Resolve by name through
-                    // adopt_into_slot_and_select, which finds the matching entry in slot_category's catalog (or inserts
-                    // a copy when the prefab is unique to cat0) and returns the index that is valid for slot_category
-                    // specifically.
-                    const auto &pe = cat0[pi];
-                    if (!pe.is_loaded)
+                    const auto &entry = catalog[index];
+                    if (!pws::select_prefab(slot_category, entry.name))
                         return false;
-                    const auto adopted_idx = pws::adopt_into_slot_and_select(
-                        slot_category,
-                        static_cast<Transmog::TransmogSlot>(0),
-                        static_cast<int>(pi)
+                    result = PickerResult::Prefab;
+                    ui.picked_prefab_name = entry.name;
+                    ui.hover_pending_prefab = entry.name;
+                    ui.hover_applied_prefab = entry.name;
+                    ui.hover_prefab_start_ms = 0;
+                    (void)DMK::log().try_log(
+                        DMK::LogLevel::Info,
+                        "[picker] prefabs-mode pick: popupSlot={} label={} name='{}'",
+                        slot_name(slot_category),
+                        label_for_prefab(entry),
+                        entry.name
                     );
-                    if (adopted_idx < 0)
-                        return false;
-                    if (out_prefab_idx)
-                        *out_prefab_idx = adopted_idx;
-                    committed = true;
-                    DMK::log().info(
-                        "[picker] prefabs-mode pick: popupSlot={} label={} adoptedIdx={} name='{}'",
-                        Transmog::slot_name(slot_category),
-                        label_for_prefab(pe.name),
-                        adopted_idx,
-                        pe.name.c_str()
-                    );
-                    if (!preview_only && !ui.prefab_keep_open_on_pick)
+                    if (!preview && !ui.prefab_keep_open_on_pick)
                         ImGui::CloseCurrentPopup();
                     return true;
                 };
@@ -756,50 +732,25 @@ namespace Transmog
                     for (int row = first_vis; row < last_vis; ++row)
                     {
                         const auto pi = static_cast<std::size_t>(s_prefab_flat[static_cast<std::size_t>(row)]);
-                        const auto &pe = cat0[pi];
-                        const char *nat_name = label_for_prefab(pe.name);
-                        // Sized for a TRANSLATED label. "(unloaded)" is longer in UTF-8 in most languages, and a
-                        // truncation here would cut the trailing `##all_prefab_<n>` id off the label, which
-                        // collapses every row onto one ImGui id.
-                        char picker_id[256];
-                        if (pe.is_loaded)
-                        {
-                            std::snprintf(
-                                picker_id,
-                                sizeof(picker_id),
-                                "[%s] %s##all_prefab_%zu",
-                                nat_name,
-                                pe.name.c_str(),
-                                pi
-                            );
-                        }
-                        else
-                        {
-                            std::snprintf(
-                                picker_id,
-                                sizeof(picker_id),
-                                lang::t("picker.prefab_row_unloaded", "[%s] %s  (unloaded)##all_prefab_%zu"),
-                                nat_name,
-                                pe.name.c_str(),
-                                pi
-                            );
-                        }
-                        // Highlight the prefab currently selected on the popup slot OR the row the Up/Down nav buttons
-                        // last moved to. Matches the items list's combined "current selection + nav cursor" highlight
-                        // rule.
+                        const auto &pe = catalog[pi];
+                        char picker_id[320];
+                        std::snprintf(
+                            picker_id,
+                            sizeof(picker_id),
+                            "[%s] %s##all_prefab_%zu",
+                            label_for_prefab(pe),
+                            pe.name.c_str(),
+                            pi
+                        );
                         const bool is_nav_target = (row == ui.nav_index);
                         const bool is_current = !ui.picked_prefab_name.empty() && ui.picked_prefab_name == pe.name;
                         const bool selected = is_current || is_nav_target;
-                        if (ImGui::Selectable(picker_id, selected, 0, ImVec2(0, 0)))
-                        {
-                            commit_prefab_at(pi);
-                        }
-                        // Auto-apply on nav only - when the Up/Down nav cursor (GUI buttons or arrow keys) lands on a
-                        // new row, feed its name into the prefab-mode hover-apply debounce. After HOVER_DEBOUNCE_MS of
-                        // dwell the commit fires with preview_only=true so the popup stays open. Mouse hover does NOT
-                        // trigger here: a body-mesh preview fans out to a full multi-actor manual_apply, which is too
-                        // disruptive to chain off casual cursor motion.
-                        if (auto_apply && is_nav_target && ui.hover_pending_prefab != pe.name)
+                        if (ImGui::Selectable(picker_id, selected, 0, ImVec2(0, 0)) && commit_prefab_at(pi))
+                            ui.nav_index = row;
+
+                        // Mouse movement alone must not trigger a full character refresh.
+                        if (auto_apply && is_nav_target && result == PickerResult::NoChange &&
+                            ui.hover_pending_prefab != pe.name)
                         {
                             ui.hover_pending_prefab = pe.name;
                             ui.hover_prefab_start_ms = Transmog::steady_ms();
@@ -811,38 +762,21 @@ namespace Transmog
 
                 // Keyboard Enter commits the nav-targeted row. Mirrors the items-list Enter behavior above, routed
                 // through commit_prefab_at so the keep-open policy applies.
-                if (ui.nav_index >= 0 && ui.nav_index < total &&
+                if (result == PickerResult::NoChange && ui.nav_index >= 0 && ui.nav_index < total &&
                     (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
                 {
                     const auto pi = static_cast<std::size_t>(s_prefab_flat[static_cast<std::size_t>(ui.nav_index)]);
                     commit_prefab_at(pi);
                 }
 
-                // Auto-apply debounce. Fires the prefab commit when the nav cursor has rested on the same row for
-                // HOVER_DEBOUNCE_MS. preview_only=true keeps the popup open across the re-equip so the user can
-                // continue browsing. The cat0 scan resolves the pending name back to a catalog index because the row
-                // loop has already ended and pi is no longer in scope. A side-cache of pi next to the name would skip
-                // this scan but the worst-case cost (~5000 entries x ~3 Hz = ~15us per 300ms) does not justify adding
-                // another SlotUIState field.
-                if (auto_apply && ui.hover_pending_prefab != ui.hover_applied_prefab &&
-                    !ui.hover_pending_prefab.empty() && ui.hover_prefab_start_ms != 0 &&
-                    (Transmog::steady_ms() - ui.hover_prefab_start_ms) >= HOVER_DEBOUNCE_MS)
+                // A hover timer must not overwrite a click or preview a row that a filter removed.
+                if (result == PickerResult::NoChange && auto_apply && ui.nav_index >= 0 && ui.nav_index < total &&
+                    ui.hover_pending_prefab != ui.hover_applied_prefab && ui.hover_prefab_start_ms != 0 &&
+                    steady_ms() - ui.hover_prefab_start_ms >= HOVER_DEBOUNCE_MS)
                 {
-                    std::size_t target_pi = 0;
-                    bool found = false;
-                    for (std::size_t i = 0; i < cat0.size(); ++i)
-                    {
-                        if (cat0[i].name == ui.hover_pending_prefab)
-                        {
-                            target_pi = i;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (found && commit_prefab_at(target_pi, true))
-                    {
-                        ui.hover_applied_prefab = ui.hover_pending_prefab;
-                    }
+                    const auto index = s_prefab_flat[static_cast<std::size_t>(ui.nav_index)];
+                    if (catalog[index].name == ui.hover_pending_prefab)
+                        commit_prefab_at(index, true);
                 }
 
                 // Hand the visible count off to the outer clamp so the nav buttons + clamp logic at end-of-function
@@ -864,12 +798,8 @@ namespace Transmog
             }
             else
             {
-                // Prefab catalog rendering is gated to prefab_mode=true (the cross-slot browser block above). The
-                // per-slot prefab list otherwise bloats the items dropdown, so when prefab_mode is OFF we render no
-                // prefab rows; only the clear-override option appears when an active prefab selection exists, so it can
-                // be undone without flipping the prefab_mode toggle on first.
-                const int cur_tgt = pws::selection_tgt_index(slot_category);
-                if (cur_tgt >= 0)
+                // Allow a clear from item mode without a trip back to the prefab list.
+                if (pws::selected_prefab(slot_category))
                 {
                     // Straight through rather than into a fixed buffer: a translated label is longer than the
                     // English one and a buffer sized for English would silently truncate it, taking the `##id`
@@ -881,9 +811,7 @@ namespace Transmog
                             ImVec2(0, 0)
                         ))
                     {
-                        if (out_prefab_idx)
-                            *out_prefab_idx = -2;
-                        committed = true;
+                        result = PickerResult::ClearPrefab;
                         ImGui::CloseCurrentPopup();
                     }
                 }
@@ -902,7 +830,8 @@ namespace Transmog
         // Hover-apply debounce
         // Fire manual_apply_slot() only after the cursor has rested on the same item for HOVER_DEBOUNCE_MS. Uses the
         // slot-scoped apply path so only this slot re-equips - other slots are untouched and do not flicker.
-        if (auto_apply && ui.hover_pending_id != ui.hover_applied_id && ui.hover_start_ms != 0 &&
+        if (result == PickerResult::NoChange && !ui.prefab_mode && auto_apply &&
+            ui.hover_pending_id != ui.hover_applied_id && ui.hover_start_ms != 0 &&
             (Transmog::steady_ms() - ui.hover_start_ms) >= HOVER_DEBOUNCE_MS)
         {
             target_item_id = ui.hover_pending_id;
@@ -913,6 +842,6 @@ namespace Transmog
 
         ImGui::EndPopup();
 
-        return committed;
+        return result;
     }
 } // namespace Transmog

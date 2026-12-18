@@ -36,9 +36,7 @@ namespace Transmog
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.65f, 0.15f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.00f, 0.72f, 0.20f, 1.0f));
         }
-        // Body-mesh catalog is populated asynchronously by a boot thread (heap walk ~1-5s). If the user has any
-        // body-mesh selection while the catalog is still loading, block Apply - the swap map cannot resolve source
-        // wrappers without the catalog and an apply would silently produce a no-op (or worse, partial substitution).
+        // Avoid a partial apply while the worker is still resolving prefab wrappers for the selected items.
         namespace pws = Transmog::prefab_wrapper_swap;
         const bool catalog_loading = pws::has_any_selection() && !pws::is_catalog_populated();
 

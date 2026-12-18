@@ -8,19 +8,22 @@
 
 namespace Transmog
 {
+    /// Choose which descriptor names can leave the mesh reader.
+    enum class MeshFilter
+    {
+        KnownAssets,
+        /// Preserve custom names for comparison with the part-prefab loader.
+        EquipmentCandidates,
+    };
+
     /**
-     * @brief Runtime source-mesh solver: the distinct per-body rig mesh prefab names a loaded item emits.
-     *
-     * It resolves the item's descriptor from the cached iteminfo registry and walks its per-body variant entry list,
-     * the same authoritative structure `dump_itemmesh_tsv` uses. The result holds every distinct rig mesh (e.g.
-     * Kliff_Mask -> {cd_phm_00_mask_00_0271_a, cd_phw_01_..., cd_pom_01_...}). It returns empty when the
-     * registries have not resolved yet, or when the item carries no variant list. Every read runs under a fault guard,
-     * and the call is safe from the game thread and from the UI thread.
-     *
-     * It lets prefab_wrapper_swap derive the body-mesh swap SOURCE from the carrier's item_id at runtime instead of a
-     * hardcoded prefab name in carrier_defaults.hpp.
+     * @brief Return distinct mesh names in the order of the item's variant records.
+     * @param filter KnownAssets restricts carrier sources to recognized families. EquipmentCandidates also
+     *               returns custom names that callers must check against the loader or the published catalog.
+     * @return An empty vector if the registries or descriptor are unavailable.
      */
-    [[nodiscard]] std::vector<std::string> variant_meshes_for_item(std::uint16_t item_id) noexcept;
+    [[nodiscard]] std::vector<std::string>
+    variant_meshes_for_item(std::uint16_t item_id, MeshFilter filter = MeshFilter::KnownAssets);
 
     /**
      * @brief Write the item-prefab TSV next to the plugin DLL, once the swap catalog exists.

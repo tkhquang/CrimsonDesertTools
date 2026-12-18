@@ -12,6 +12,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -39,10 +40,6 @@ namespace Transmog
         // StringInfoRegistry slot. Both holders dereference to a registry struct with the shared
         // pa::StaticInfoManager2 layout that static_info_manager.hpp owns. Every row index goes through
         // static_info::def_slot.
-        //
-        // A stale container offset fails SILENTLY: the neighboring offset also holds a valid heap pointer, so no
-        // plausibility guard trips and the walk yields nothing useful. On patch day, verify the layout against live
-        // memory.
 
         // The item's name is on the manager row (static_info::name_slot), not on the descriptor.
         constexpr ptrdiff_t OFF_META_SUB = 0x110;
@@ -120,48 +117,16 @@ namespace Transmog
             return v.value_or(0);
         }
 
-        size_t read_printable_into(const char *src, char *dst, size_t max_len) noexcept
+        std::string read_name_copy(std::uintptr_t address, std::size_t limit)
         {
-            size_t n = 0;
-            __try
-            {
-                for (size_t i = 0; i < max_len; ++i)
-                {
-                    char c = src[i];
-                    if (c == 0)
-                        break;
-                    // Reject control bytes (0x01..0x1F): a misaligned or torn heap read lands on pointer/length bytes
-                    // that carry low control values, so a control byte aborts the read. Accept high bytes
-                    // (0x80..0xFF), because some item name keys use UTF-8 - the Roman numerals in
-                    // `Goblin_Merchant_Fabric_Armor_*` use `E2 85 A2..A5`. A printable-ASCII-only filter zeroes the
-                    // whole name and drops the item from the prefab pass entirely. Such an item never reaches the
-                    // exact/base maps, so its prefab loses its item link. This mirrors the name reader in
-                    // item_name_table.cpp.
-                    if (static_cast<unsigned char>(c) < 0x20)
-                    {
-                        n = 0;
-                        break;
-                    }
-                    dst[n++] = c;
-                }
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                n = 0;
-            }
-            return n;
+            std::array<char, 512> buffer;
+            return std::string{
+                static_info::read_name(address, std::span{buffer}.first(std::min(limit, buffer.size())))
+            };
         }
 
-        std::string read_cstr_safe(const char *src, size_t max_len) noexcept
-        {
-            char buf[512];
-            const size_t cap = max_len < sizeof(buf) ? max_len : sizeof(buf);
-            size_t n = read_printable_into(src, buf, cap);
-            return std::string(buf, n);
-        }
-
-        // Read a StringRef descriptor {char* ptr @+0x00, u32 len @+0x08}.
-        std::string read_string_ref(uintptr_t node) noexcept
+        /// Read the length and data pointer from one engine StringRef.
+        std::string read_string_ref(uintptr_t node)
         {
             if (!node)
                 return {};
@@ -172,12 +137,11 @@ namespace Transmog
             const uintptr_t cstr = read_qword_safe(node + OFF_REF_PTR, ok);
             if (!ok || !DMK::memory::is_plausible_ptr(DMK::Address{cstr}))
                 return {};
-            return read_cstr_safe(reinterpret_cast<const char *>(cstr), len + 1);
+            return read_name_copy(cstr, len + 1);
         }
 
-        // stringinfo ICON wrapper: the StringRef is reached via wrap+0x18. An inline wrapper points back at its own
-        // +0x20 and an external one points elsewhere. Dereference wrap+0x18 so both layouts resolve.
-        std::string read_wrapper_string(uintptr_t wrap) noexcept
+        /// The definition points to a StringRef at OFF_WRAP_DESC for both inline and external names.
+        std::string read_wrapper_string(uintptr_t wrap)
         {
             if (!wrap)
                 return {};
@@ -241,52 +205,6 @@ namespace Transmog
                 out.push_back(c);
             }
             return out;
-        }
-
-        // Build the pool from the prefab_wrapper_swap cached catalog. Engine-validated, zero garbage, but
-        // vtable-filtered: walk_string_info accepts only one wrapper vtable identity, so it drops some legitimate cd_*
-        // prefabs (bags, monsters, NPCs, accessories). The supplementary stringinfo walk below recovers those.
-        std::size_t build_pool_from_catalog(std::set<std::string> &out)
-        {
-            auto &logger = DMK::log();
-            if (!prefab_wrapper_swap::is_catalog_populated())
-            {
-                logger.warning("[itemprefab] prefab catalog not yet populated");
-                return 0;
-            }
-            const auto &cat = prefab_wrapper_swap::slot_catalog(Transmog::TransmogSlot::Helm);
-            std::size_t added = 0;
-            for (const auto &e : cat)
-            {
-                if (e.name.empty())
-                    continue;
-                if (out.insert(to_lower(e.name)).second)
-                    ++added;
-            }
-            return added;
-        }
-
-        // Collect every LIVE partprefab wrapper name across all slot catalogs (lowercased). Used to detect the helm
-        // `_dd` runtime-suffix case: the swap/carrier path matches wrappers by EXACT name, and the engine instantiates
-        // the default helm variant's wrapper as `<mesh>_dd` while the bare `<mesh>` exists only as a data/string entry
-        // with no live wrapper. Linking items to the `_dd` name keeps this dump aligned with what carrier_defaults and
-        // the swap resolver can actually match (cf. carrier_defaults.hpp Oongka-helm note + prefab_wrapper_swap.cpp
-        // HELM_SLOT_ID "helm is the only pair with a suffix").
-        std::size_t collect_live_wrapper_names(std::set<std::string> &out)
-        {
-            if (!prefab_wrapper_swap::is_catalog_populated())
-                return 0;
-            std::size_t added = 0;
-            for (std::size_t s = 0; s < static_cast<std::size_t>(Transmog::TransmogSlot::Count); ++s)
-            {
-                const auto &cat = prefab_wrapper_swap::slot_catalog(static_cast<Transmog::TransmogSlot>(s));
-                for (const auto &e : cat)
-                {
-                    if (!e.name.empty() && out.insert(to_lower(e.name)).second)
-                        ++added;
-                }
-            }
-            return added;
         }
 
         // Allow-list of asset-name prefixes for the stringinfo enrich pass. Each accepted family resolves to a real
@@ -710,8 +628,7 @@ namespace Transmog
          *          safe: the item-group vector sits below the list with the same {data, count} head. On some items
          *          the bytes past its u16 array look like a mesh pointer, so the group vector clears a small
          *          threshold. The real list validates on every item with body variants and wins by a wide margin.
-         *          Drift reaches the log as a WARNING even though it self-corrected, so patch day is visible rather
-         *          than silent.
+         *          The resolver reports drift even if an alternate offset passes the checks.
          */
         ptrdiff_t resolve_variant_list_offset(uintptr_t item_arr, uint32_t itemCount, uint32_t stringCount) noexcept
         {
@@ -817,9 +734,14 @@ namespace Transmog
             return s_off;
         }
 
-        // Not noexcept: it builds a std::vector<std::string>, so a bad_alloc must stay propagatable.
-        std::vector<std::string>
-        resolve_variant_meshes(uintptr_t desc, uintptr_t string_arr, uint32_t stringCount, ptrdiff_t variant_list_off)
+        /// Read each variant's mesh handle. The low 16 bits select a StringInfo row.
+        std::vector<std::string> resolve_variant_meshes(
+            uintptr_t desc,
+            uintptr_t string_arr,
+            uint32_t string_count,
+            ptrdiff_t variant_list_off,
+            MeshFilter filter = MeshFilter::KnownAssets
+        )
         {
             std::vector<std::string> meshes;
             if (!desc || !string_arr || variant_list_off == 0)
@@ -832,8 +754,6 @@ namespace Transmog
             for (uint32_t e = 0; e < count; ++e)
             {
                 const uintptr_t entry = entries + static_cast<uintptr_t>(e) * VARIANT_ENTRY_STRIDE;
-                // entry+OFF_ENTRY_MESH points into the variant table at the entry's mesh handle. Deref it to get the
-                // handle whose low 16 bits index stringinfo.
                 const uintptr_t mesh_ptr = read_qword_safe(entry + OFF_ENTRY_MESH, ok);
                 if (!mesh_ptr)
                     continue;
@@ -841,11 +761,21 @@ namespace Transmog
                 if (!ok)
                     continue;
                 const uint16_t slot = static_cast<uint16_t>(handle & 0xFFFFu);
-                if (slot == 0xFFFF || slot >= stringCount)
+                if (slot == 0xFFFF || slot >= string_count)
                     continue;
                 const uintptr_t wrap = read_qword_safe(static_info::def_slot(string_arr, slot), ok);
-                std::string mesh = to_lower(read_wrapper_string(wrap));
-                if (mesh.empty() || !starts_with_asset_prefix(mesh) || mesh.find("dropitem") != std::string::npos)
+                auto raw = read_wrapper_string(wrap);
+                auto mesh = to_lower(raw);
+                if (mesh.empty() || mesh.find("dropitem") != std::string::npos)
+                    continue;
+                if (filter == MeshFilter::EquipmentCandidates && !mesh.starts_with("cd_"))
+                {
+                    // Preserve the exact loader key. Only the rejection checks ignore case.
+                    if (mesh.starts_with("itemicon_") || mesh.find_first_of("/\\") != std::string::npos)
+                        continue;
+                    mesh = std::move(raw);
+                }
+                else if (!starts_with_asset_prefix(mesh))
                     continue;
                 if (std::find(meshes.begin(), meshes.end(), mesh) == meshes.end())
                     meshes.push_back(std::move(mesh));
@@ -867,7 +797,7 @@ namespace Transmog
         };
     } // namespace
 
-    std::vector<std::string> variant_meshes_for_item(std::uint16_t item_id) noexcept
+    std::vector<std::string> variant_meshes_for_item(std::uint16_t item_id, MeshFilter filter)
     {
         // Resolve the iteminfo + stringinfo registries once (same holders dump_itemmesh_tsv uses) and cache them -
         // they are stable for the session. Retry the AOB resolve while it fails (e.g. called before the
@@ -920,37 +850,20 @@ namespace Transmog
         if (!ok || !DMK::memory::is_plausible_ptr(DMK::Address{desc}))
             return {};
 
-        // The solver builds strings and a vector, and this boundary is noexcept, so contain the allocation failure
-        // here rather than let it terminate the process.
-        try
-        {
-            return resolve_variant_meshes(
-                desc,
-                string_arr,
-                stringCount,
-                cached_variant_list_offset(item_arr, itemCount, stringCount)
-            );
-        }
-        catch (...)
-        {
-            return {};
-        }
+        return resolve_variant_meshes(
+            desc,
+            string_arr,
+            stringCount,
+            cached_variant_list_offset(item_arr, itemCount, stringCount),
+            filter
+        );
     }
 
     void dump_itemmesh_tsv(std::stop_token stop)
     {
         auto &logger = DMK::log();
 
-        // Wait on the swap catalog before the prefab pool sources anything from it. The catalog pass reads
-        // prefab_wrapper_swap's slot catalog, which populate_slot_catalogs() builds after a world load (on the
-        // save-load tick, or lazily on first overlay open). Both dump triggers spawn this routine in a detached
-        // thread the instant the dump flag is set, which can beat that build and leave the pool incomplete.
-        //
-        // Wait for the catalog rather than cap the wait: there is no valid timeout here. A player can sit at the main
-        // menu for days with no world and therefore no catalog, so any cap skips the dump, or degrades it, for a state
-        // that is normal and not failed. A poll until the catalog exists yields a complete dump whenever the world
-        // finally loads, however long that takes. The wait is free, because this already runs off the main thread, and
-        // the thread is reclaimed at process exit if a world is never entered.
+        // The worker can start at the main menu. Wait for the first world or a stop request.
         if (!prefab_wrapper_swap::is_catalog_populated())
         {
             logger.info("[itemprefab] waiting for swap catalog before dumping");
@@ -1017,14 +930,17 @@ namespace Transmog
             return;
         }
 
-        // Four pool sources feed one set: the prefab_wrapper_swap cached catalog, a supplementary stringinfo walk
-        // for the cd_* entries the swap-catalog's vtable filter dropped, the unfiltered AppearanceTableLoader
-        // registry, and a bounded-window asset-pool byte-scan for the residue. The loader registry goes in
-        // unfiltered because its own walker keys on the body-mesh slot tag and drops every entry without one, while
-        // the dump wants them all for the gimmick/collection/lamp/puzzle families.
+        // Use one snapshot for both the initial pool and the live helm suffix check.
+        // The diagnostic dump also covers non-equipment loader entries.
         const auto t0 = std::chrono::steady_clock::now();
-        std::set<std::string> pool_set;
-        const auto from_catalog = build_pool_from_catalog(pool_set);
+        std::set<std::string> live_wrapper_set;
+        if (const auto catalog = prefab_wrapper_swap::catalog_snapshot())
+        {
+            for (const auto &entry : *catalog)
+                live_wrapper_set.insert(to_lower(entry.name));
+        }
+        auto pool_set = live_wrapper_set;
+        const auto from_catalog = pool_set.size();
         const auto from_stringinfo = enrich_pool_from_stringinfo(pool_set, string_arr, stringCount);
         std::size_t from_loader = 0;
         prefab_wrapper_swap::for_each_loader_prefab_name(
@@ -1052,13 +968,6 @@ namespace Transmog
             return;
         }
 
-        // Live partprefab wrapper names (from the swap catalogs). The item walk consults them to link an item to the
-        // `_dd` helm-variant wrapper the swap/carrier path actually matches, and the emit loop consults them to drop
-        // the dead bare data-name.
-        std::set<std::string> live_wrapper_set;
-        const auto live_wrapper_count = collect_live_wrapper_names(live_wrapper_set);
-        logger.info("[itemprefab] live-wrapper set: {} names (for `_dd` helm-suffix linking)", live_wrapper_count);
-
         // Walk iteminfo and collect item entries with their icon-derived prefab and base. Emission runs later from
         // the pool's perspective, so this walk only collects.
         std::vector<ItemEntry> items;
@@ -1077,12 +986,10 @@ namespace Transmog
             std::string internal_name = read_string_ref(name_wrap);
             if (internal_name.empty())
             {
-                // Recover entries whose StringRef length field is unreadable or zero while the character pointer is
-                // still valid: read the pointer target with a fixed bound. read_cstr_safe stops at the first
-                // non-printable byte, so the bound cannot overrun.
+                // A valid string pointer can survive a missing length field.
                 const uintptr_t alt_ptr = read_qword_safe(name_wrap, ok);
                 if (ok && DMK::memory::is_plausible_ptr(DMK::Address{alt_ptr}))
-                    internal_name = read_cstr_safe(reinterpret_cast<const char *>(alt_ptr), 128);
+                    internal_name = read_name_copy(alt_ptr, 128);
             }
             if (internal_name.empty())
             {
@@ -1130,8 +1037,9 @@ namespace Transmog
                 icon_prefab = icon_prefab.substr(long_prefix.size());
                 is_prefab_icon = true;
             }
-            else if (icon_prefab.size() >= short_prefix.size() &&
-                     icon_prefab.substr(0, short_prefix.size()) == short_prefix)
+            else if (
+                icon_prefab.size() >= short_prefix.size() && icon_prefab.substr(0, short_prefix.size()) == short_prefix
+            )
             {
                 icon_prefab = icon_prefab.substr(short_prefix.size());
             }

@@ -1,17 +1,41 @@
 #ifndef TRANSMOG_STATIC_INFO_MANAGER_HPP
 #define TRANSMOG_STATIC_INFO_MANAGER_HPP
 
+#include <DetourModKit/memory.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <string_view>
 
 namespace Transmog::static_info
 {
     /**
+     * @brief Read a bounded UTF-8 name into caller storage.
+     * @return A view into the buffer, or an empty view on a fault, control byte or absent terminator.
+     * @details A string can end at a page boundary. Stop at the NUL so a valid short name never probes the next page.
+     */
+    [[nodiscard]] inline std::string_view read_name(std::uintptr_t address, std::span<char> buffer) noexcept
+    {
+        if (!DMK::memory::is_plausible_ptr(DMK::Address{address}))
+            return {};
+        for (std::size_t i = 0; i < buffer.size(); ++i)
+        {
+            const auto byte = DMK::memory::read<char>(DMK::Address{address + i});
+            if (!byte)
+                return {};
+            if (*byte == '\0')
+                return {buffer.data(), i};
+            if (static_cast<unsigned char>(*byte) < 0x20)
+                return {};
+            buffer[i] = *byte;
+        }
+        return {};
+    }
+    /**
      * @brief Memory geometry of the engine's pa::StaticInfoManager2 base, shared by every pa::*InfoManager.
      *
-     * iteminfo, ItemGroupInfo, StringInfo and SkillInfo all derive from this base, so this is the ONE place their
-     * container offsets are written down. The geometry moves as a UNIT on patch day, and a partial edit across the
-     * files that walk it (item_name_table.cpp, prefab_wrapper_swap.cpp, itemmesh_dumper.cpp) fails silently.
+     * @details ItemInfo, ItemGroupInfo, StringInfo and SkillInfo share this layout. A stale field can still
+     *          point to valid memory, so each consumer also checks the row or definition it reads.
      *
      *     manager + ENTRY_ARRAY_OFFSET                      -> row array base
      *     manager + COUNT_OFFSET                            -> row count (dword)
