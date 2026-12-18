@@ -2674,6 +2674,7 @@ Item_Banded_Peacock	Banded Peacock Butterfly
 Item_Bee	Honeybee
 Item_Beetle	Beetle
 Item_Beighen_Enchant_Coin	Beighen Refinement Token
+Item_BlackMarket_Ocean_SmuggleBox	Drifting Cargo Box
 Item_BlackTail_Flycatcher	Desert Wheatear
 Item_Black_Centipede	Black Centipede
 Item_BlueJay	Blue Jay
@@ -2869,9 +2870,9 @@ Item_Skill_AbyssGear_AddKillSkillLevel_LV3	Energy Drain III
 Item_Skill_AbyssGear_AddMoneyDropRate_LV1	Fortune I
 Item_Skill_AbyssGear_AddMoneyDropRate_LV2	Fortune II
 Item_Skill_AbyssGear_AddMoneyDropRate_LV3	Fortune III
-Item_Skill_AbyssGear_AdditionalThief_LV1	Ledgermain I
-Item_Skill_AbyssGear_AdditionalThief_LV2	Ledgermain II
-Item_Skill_AbyssGear_AdditionalThief_LV3	Ledgermain III
+Item_Skill_AbyssGear_AdditionalThief_LV1	Legerdemain I
+Item_Skill_AbyssGear_AdditionalThief_LV2	Legerdemain II
+Item_Skill_AbyssGear_AdditionalThief_LV3	Legerdemain III
 Item_Skill_AbyssGear_AncientPeople_ChargeShot	Rushing Wind
 Item_Skill_AbyssGear_AntumbraArchon	Revelation's End
 Item_Skill_AbyssGear_Antumbra_Spear	Warden of Darkness
@@ -5853,7 +5854,7 @@ Recipe_Item_Skill_AbyssGear_AddCriticalRateByMaterialKey_PlateArmor_LV1	Gear Blu
 Recipe_Item_Skill_AbyssGear_AddFrendly_LV1	Gear Blueprint: Solidarity
 Recipe_Item_Skill_AbyssGear_AddKillSkillLevel_LV1	Gear Blueprint: Energy Drain
 Recipe_Item_Skill_AbyssGear_AddMoneyDropRate_LV1	Gear Blueprint: Fortune
-Recipe_Item_Skill_AbyssGear_AdditionalThief_LV1	Gear Blueprint: Ledgermain
+Recipe_Item_Skill_AbyssGear_AdditionalThief_LV1	Gear Blueprint: Legerdemain
 Recipe_Item_Skill_AbyssGear_AncientPeople_ChargeShot	Gear Blueprint: Rushing Wind
 Recipe_Item_Skill_AbyssGear_AntumbraArchon	Gear Blueprint: Revelation's End
 Recipe_Item_Skill_AbyssGear_Antumbra_Spear	Gear Blueprint: Warden of Darkness
@@ -8249,6 +8250,11 @@ item_hugeship_sail_open_0001_index02	Giant Golden Compass Sail
 item_mantlet_01	Rolling Mantlet
 item_mantlet_03	Rolling Siege Mantlet
 item_mantlet_04	Stationary Siege Mantlet
+item_mo_00_prp_christmastree_000_0001	Cozy Winter Festival Tree
+item_mo_00_prp_christmastree_001_0001	Dazzling Winter Festival Tree
+item_mo_00_prp_giftbox_set_000_0001	Cozy Winter Festival Gift
+item_mo_00_prp_giftbox_set_000_0002	Generous Winter Festival Gifts
+item_mo_00_prp_giftbox_set_000_0003	Lavish Winter Festival Gifts
 item_ship_bowdeco_0001	Medium Gentle Wave Figurehead
 item_ship_bowdeco_0002	Medium Fair Wind Figurehead
 item_ship_bowdeco_0004	Medium Skyborne Beast Figurehead
