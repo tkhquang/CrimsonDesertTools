@@ -77,9 +77,7 @@ namespace Transmog
         // Stable game-data item name (e.g. "Kliff_PlateArmor_Helm"). The sole persistent identifier in the preset JSON.
         // Resolved to `item_id` at load time or after the deferred catalog scan.
         std::string item_name;
-        // Optional body-mesh prefab name (e.g. "cd_nhw_no_ub_20027"). Empty when this slot has no body-mesh override.
-        // apply_to_state resolves it against prefab_wrapper_swap::slot_catalog(). While the catalog is unpopulated
-        // (boot heap walk still running) the resolution retries once the catalog finishes.
+        /// A preset stores the prefab name because a catalog refresh can change the row index.
         std::string prefab_name;
         // Per-channel dye overrides (16 channels max). Channels with group_hash == 0 are passed through to the engine
         // unchanged.

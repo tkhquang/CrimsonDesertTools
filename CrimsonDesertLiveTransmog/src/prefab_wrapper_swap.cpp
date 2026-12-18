@@ -15,7 +15,6 @@
 #include <cdcore/controlled_char.hpp>
 
 #include <DetourModKit.hpp>
-#include <DetourModKit/region.hpp>
 
 #include <Windows.h>
 
@@ -25,13 +24,17 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -40,6 +43,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Transmog::prefab_wrapper_swap
@@ -52,44 +56,17 @@ namespace Transmog::prefab_wrapper_swap
         std::optional<DMK::StoppableWorker> s_boot_scan_worker;
     } // namespace
 
-    // Constants
-    //
-    // StringInfo registry (pa::StringInfoManager, a pa::StaticInfoManager2<> subclass). Its count and row array are
-    // the shared base layout owned by static_info_manager.hpp. Each row's definition pointer names one entry below.
-    //
-    // A stale container offset fails SILENTLY: the neighboring offset also dereferences to a valid heap pointer, so
-    // the plausibility guard below does not trip and the walk emits garbage instead of a bail. Verify the layout
-    // against live memory on patch day.
-    // Per-entry layout:
-    //   +0x00 u32 name hash (lookup3, the same value as the row key), +0x04 u32 row index, +0x10 wrapper-ptr
-    // The name lives in the wrapper. A short-name entry embeds its wrapper inside the entry itself, so its characters
-    // land inside the header copy below. A long-name entry points at an external wrapper. The row's own name slot
-    // holds the StringInfo sentinel (resolved into s_string_info_vtable: the engine's static empty wrapper), so the
-    // entry's string is reached only through +0x10.
-    //
-    // A stale per-entry layout fails SILENTLY: the row-index compare rejects every entry and the catalog walk reports
-    // index-pass=0. Check that counter first on patch day.
-    //
-    // Wrapper layout:
-    //   +0x00 string ptr, +0x08 u32 length, +0x0C u32 hash (or WRAPPER_HASH_UNSET), +0x10 refcount i32,
-    //   +0x14 mode flag, +0x15 tombstone
-
-    // Layout / sanity constants (compile-time only, not patchable).
-    constexpr std::size_t ENTRY_HASH_OFF = 0x00;
+    // A StringInfo row uses the empty-name sentinel. Its definition carries the row index at +0x04
+    // and points to the actual wrapper at +0x10. A short name can share the definition's allocation.
+    // An index mismatch rejects the row even if a stale field still holds a plausible heap pointer.
     constexpr std::size_t ENTRY_ROW_INDEX_OFF = 0x04;
     constexpr std::size_t WRAPPER_PTR_OFF = 0x10;
     constexpr std::size_t EXT_NAME_MAX = 256;
-    // Cap on a loader-resolved prefab name. Used by both name-resolution sites in this file.
     constexpr std::size_t LOADER_NAME_CAP = 96;
     constexpr std::uint32_t MIN_PLAUSIBLE_COUNT = 100;
     constexpr std::uint32_t MAX_PLAUSIBLE_COUNT = 200000;
 
-    // Runtime-resolved data globals
-    //
-    // Resolved by AOB cascades at init() (see aob_resolver.hpp::string_info_registry() et al). Atomic because
-    // init runs on the main thread while the hot path (walk_string_info, enumerate_loader_registry_into_catalog) can
-    // run on the background population thread. Zero means "not resolved yet". Every consumer must verify a non-zero
-    // value before it dereferences.
+    // The setup thread publishes registry addresses before the catalog worker reads them.
     static std::atomic<std::uintptr_t> s_string_info_registry{0};
     static std::atomic<std::uintptr_t> s_string_info_vtable{0};
     static std::atomic<std::uintptr_t> s_loader_registry_singleton{0};
@@ -288,6 +265,10 @@ namespace Transmog::prefab_wrapper_swap
     // from swap plans alone, which wipes these on the next apply - including the clearing apply, which is exactly when
     // the sweep needs them in order to recognize them as orphans.
     static std::unordered_set<std::uintptr_t> s_direct_fakes_per_char[3];
+
+    // Park old wrappers until the next install identifies which visuals still belong to the body.
+    // The swap map mutex protects these addresses. A world reset invalidates every parked wrapper.
+    static std::unordered_set<std::uintptr_t> s_pending_stale_per_char[CARRIER_CHAR_COUNT];
 
     // Destination tracking: every record we substituted, with its original Kliff wrapper. On deactivate, we walk this
     // vector and write the original wrapper back into the dest slot. This reverses our wrapper-substitution at the
@@ -541,39 +522,6 @@ namespace Transmog::prefab_wrapper_swap
         );
     }
 
-    // SEH-isolated C-string read. DMK has no bounded NUL-terminated read verb, so this one keeps its own guard.
-
-    static std::size_t read_cstr_seh(const void *p, char *out, std::size_t cap) noexcept
-    {
-        if (!p || cap == 0)
-            return SIZE_MAX;
-        std::size_t len = SIZE_MAX;
-        [&]() __declspec(noinline)
-        {
-            __try
-            {
-                const auto *src = static_cast<const volatile char *>(p);
-                for (std::size_t i = 0; i < cap; ++i)
-                {
-                    const char c = src[i];
-                    out[i] = c;
-                    if (c == 0)
-                    {
-                        len = i;
-                        return;
-                    }
-                }
-                out[cap - 1] = 0;
-                len = SIZE_MAX;
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                len = SIZE_MAX;
-            }
-        }();
-        return len;
-    }
-
     // Bumps a wrapper's refcount via Interlocked, gated on the same condition the engine's own retain path uses
     // (refcount field >= 0). No-op if the wrapper is the sentinel or the refcount is already negative ("static, do not
     // refcount").
@@ -640,407 +588,235 @@ namespace Transmog::prefab_wrapper_swap
         return DMK::memory::write_in_place<std::uintptr_t>(DMK::Address{dest_addr}, orig_wrapper).has_value();
     }
 
-    // AppearanceTableLoader public API
-
-    void for_each_loader_prefab_name(const std::function<void(std::string_view)> &cb) noexcept
+    namespace
     {
-        // Mirror of `enumerate_loader_registry_into_catalog` minus the slot-tag filter and pending-merge bookkeeping.
-        // Walks the table struct (singleton+0x50) entry-by-entry, reads the inline key name from each wrapper, emits
-        // via callback. Skips the StringInfo-vtable sentinel rows that hold metadata-only (non-name-bearing) entries.
-        if (!cb)
-            return;
-        const auto singleton_abs = s_loader_registry_singleton.load(std::memory_order_acquire);
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{singleton_abs}))
-            return;
-        const auto singleton_ptr = DMK::memory::read<std::uint64_t>(DMK::Address{singleton_abs}).value_or(0);
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{singleton_ptr}))
-            return;
-        // singleton + 0x50 = table struct (matches internal LOADER_REGISTRY_TABLE_OFF defined later in this TU).
-        const std::uintptr_t table_struct = singleton_ptr + 0x50;
-        const auto count = DMK::memory::read<std::uint32_t>(DMK::Address{table_struct + 0x04}).value_or(0);
-        const auto data_array_ptr = DMK::memory::read<std::uint64_t>(DMK::Address{table_struct + 0x18}).value_or(0);
-        if (count == 0 || count > 100000 || !DMK::memory::is_plausible_ptr(DMK::Address{data_array_ptr}))
-            return;
-
-        std::vector<std::uintptr_t> entry_ptrs;
-        entry_ptrs.resize(count);
-        const bool bulk_ok =
-            DMK::memory::read_into(
-                DMK::Address{data_array_ptr},
-                std::span{reinterpret_cast<std::byte *>(entry_ptrs.data()), count * sizeof(std::uintptr_t)}
-            )
-                .has_value();
-
-        const auto vtable_sentinel = s_string_info_vtable.load(std::memory_order_acquire);
-        char nameBuf[EXT_NAME_MAX + 1] = {0};
-        for (std::uint32_t i = 0; i < count; ++i)
+        using SlotIndices = std::array<int, SLOT_COUNT>;
+        constexpr auto EMPTY_SELECTION = []() noexcept
         {
-            const std::uintptr_t entry =
-                bulk_ok ? entry_ptrs[i]
-                        : DMK::memory::read<std::uint64_t>(DMK::Address{data_array_ptr + 8ULL * i}).value_or(0);
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{entry}))
-                continue;
-            const auto wrapper = DMK::memory::read<std::uint64_t>(DMK::Address{entry + 0x08}).value_or(0);
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{wrapper}))
-                continue;
-            if (wrapper == vtable_sentinel)
-                continue;
-            const auto rlen = read_cstr_seh(reinterpret_cast<const void *>(wrapper + 0x18), nameBuf, LOADER_NAME_CAP);
-            if (rlen == SIZE_MAX || rlen == 0)
-                continue;
-            cb(std::string_view(nameBuf, rlen));
-        }
-    }
+            SlotIndices indices{};
+            indices.fill(-1);
+            return indices;
+        }();
 
-    // Per-slot catalog state
-    //
-    // Built lazily on first overlay open via populate_slot_catalogs(). Each catalog holds the prefabs whose inline name
-    // starts with the slot-specific sub-prefix (e.g. "cd_phm_00_hel_00_"). Selection indices index into the catalog
-    // vector. -1 means "unset".
-    //
-    // Catalog mutex is separate from s_map_mtx so the UI thread can refresh without serializing with the active hot
-    // path. The hot path never reads catalogs. It reads s_swap_map_per_char, which each apply rebuilds from the catalog
-    // selections of one character.
-    static std::mutex s_catalog_mtx;
-    static std::array<std::vector<PrefabEntry>, static_cast<std::size_t>(Transmog::TransmogSlot::Count)>
-        s_slot_catalogs;
-
-    // Per-slot picker selection state. Sentinel -1 means "no selection". Any non-negative value indexes into the
-    // slot's catalog. The arrays are sized to TransmogSlot::Count, so a fixed-length brace-init list drifts whenever a
-    // new slot is added. A helper returns an array filled with -1 instead. The count then follows the enum size
-    // automatically.
-    static constexpr auto INITIAL_SELECTION_INDICES = []()
-    {
-        constexpr auto N = static_cast<std::size_t>(Transmog::TransmogSlot::Count);
-        std::array<int, N> a{};
-        for (std::size_t i = 0; i < N; ++i)
-            a[i] = -1;
-        return a;
-    }();
-    static std::array<int, static_cast<std::size_t>(Transmog::TransmogSlot::Count)> s_sel_src_idx =
-        INITIAL_SELECTION_INDICES;
-    static std::array<int, static_cast<std::size_t>(Transmog::TransmogSlot::Count)> s_sel_tgt_idx =
-        INITIAL_SELECTION_INDICES;
-    static std::atomic<bool> s_catalog_populated{false};
-
-    // Per-character buffered copies of the selection arrays. UI writes through set_selection mirror into
-    // s_sel_src_idx_per_char[active-1] / s_sel_tgt_idx_per_char[active-1]. The globals above stay as the "active
-    // editing view" the UI reads back. `apply_selections_to_swap_map` rebuilds the active character's bucket
-    // (s_swap_map_per_char[active-1]) from that character's row each apply. It leaves the other characters' buckets
-    // intact, so a substitution picked on Damiane stays live in the engine's wrapper-substitution path even while the
-    // user edits another character. Without these rows the picker writes a single global, which the next dropdown
-    // switch overwrites. That silently drops the outgoing character's variant.
-    //
-    // s_active_char_idx is 0 until PresetManager::apply_to_state binds a character via set_active_char_idx(). While idx
-    // is 0, set_selection writes only to the globals (boot-time defaults).
-    static std::atomic<std::uint32_t> s_active_char_idx{0};
-    static std::array<std::array<int, static_cast<std::size_t>(Transmog::TransmogSlot::Count)>, 3>
-        s_sel_src_idx_per_char = {INITIAL_SELECTION_INDICES, INITIAL_SELECTION_INDICES, INITIAL_SELECTION_INDICES};
-    static std::array<std::array<int, static_cast<std::size_t>(Transmog::TransmogSlot::Count)>, 3>
-        s_sel_tgt_idx_per_char = {INITIAL_SELECTION_INDICES, INITIAL_SELECTION_INDICES, INITIAL_SELECTION_INDICES};
-
-    // Shared StringInfo walker (bulk-copy fast path)
-    //
-    // A shared helper so every caller reuses one bulk-copy + vtable filter + prefix gate, without a duplicate
-    // SEH-isolated read setup. The visitor receives the entry pointer, decoded name, wrapper-ptr (entry+0x18) and hash
-    // (entry+0x00) for each entry whose vtable matches the StringInfo sentinel and whose inline name starts with
-    // `prefix`.
-    //
-    // Long-name entries (external string at +0x20 instead of inline) bypass the prefix gate and use Path B
-    // (wrapper-chain decode), so any caller that passes a non-empty prefix still gets long names that match the prefix
-    // in their decoded form.
-    //
-    // Returns the total entries walked. It logs walk timing at debug level.
-    using EntryVisitor =
-        std::function<void(std::uintptr_t entry, const char *name, std::uintptr_t wrapper, std::uint32_t hash)>;
-    static std::uint32_t walk_string_info(std::string_view prefix, EntryVisitor visitor) noexcept
-    {
-        auto &logger = DMK::log();
-        const std::size_t prefix_len = prefix.size();
-
-        const auto reg_abs = s_string_info_registry.load(std::memory_order_acquire);
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{reg_abs}))
+        struct CatalogState
         {
-            logger.warning(
-                "[prefab-swap] walk_string_info: registry not resolved (s_string_info_registry=0). Returning 0 "
-                "entries; the picker dropdown will be empty until init() succeeds."
-            );
-            return 0;
-        }
-        const auto reg_addr = reinterpret_cast<const void *>(reg_abs);
-        const auto registry_ptr =
-            DMK::memory::read<std::uint64_t>(DMK::Address{reinterpret_cast<std::uintptr_t>(reg_addr)}).value_or(0);
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{registry_ptr}))
-            return 0;
-
-        const auto count =
-            DMK::memory::read<std::uint32_t>(DMK::Address{registry_ptr + static_info::COUNT_OFFSET}).value_or(0);
-        const auto array_ptr =
-            DMK::memory::read<std::uint64_t>(DMK::Address{registry_ptr + static_info::ENTRY_ARRAY_OFFSET}).value_or(0);
-        if (count < MIN_PLAUSIBLE_COUNT || count > MAX_PLAUSIBLE_COUNT ||
-            !DMK::memory::is_plausible_ptr(DMK::Address{array_ptr}))
-            return 0;
-
-        // One-time identity check on the registry object. The slot ladder proves where the engine STORES the
-        // pa::StringInfoManager, not what the slot holds: a slot that moved by one pointer on a patch yields a sibling
-        // manager with the same container layout, and every guard below then passes on the wrong catalog. StringInfo is
-        // the one manager whose rows carry no name, so each of its rows holds the engine's static empty wrapper, and a
-        // sibling's rows do not.
-        static std::atomic<bool> s_registry_type_checked{false};
-        const auto empty_name = s_string_info_vtable.load(std::memory_order_acquire);
-        if (empty_name != 0 && !s_registry_type_checked.exchange(true, std::memory_order_acq_rel))
-        {
-            const auto first_name =
-                DMK::memory::read<std::uintptr_t>(DMK::Address{static_info::name_slot(array_ptr, 0)}).value_or(0);
-            if (first_name == empty_name)
-                logger.debug("[prefab-swap] StringInfoRegistry pointee verified: its rows carry the empty name");
-            else
-                logger.warning(
-                    "[prefab-swap] StringInfoRegistry pointee {:#x} names its rows ({:#x}, expected {:#x}), so it is "
-                    "not the StringInfo manager. The slot ladder resolved a neighboring global, or the row layout "
-                    "changed, and the catalog walk is not trustworthy on this build",
-                    registry_ptr,
-                    first_name,
-                    empty_name
-                );
-        }
-
-        // Bulk-copy the row array so the inner loop reads from process memory without a per-element SEH frame. Falls
-        // back to per-row SEH reads if the bulk copy faults. The copy holds whole rows, so an entry pointer sits at
-        // every ROW_WORDS-th qword.
-        constexpr std::size_t ROW_WORDS = static_info::ENTRY_STRIDE / sizeof(std::uintptr_t);
-        constexpr std::size_t ROW_DEF_WORD = static_cast<std::size_t>(static_info::DEF_OFFSET) / sizeof(std::uintptr_t);
-        static_assert(static_info::ENTRY_STRIDE % sizeof(std::uintptr_t) == 0);
-        static_assert(static_cast<std::size_t>(static_info::DEF_OFFSET) % sizeof(std::uintptr_t) == 0);
-        std::vector<std::uintptr_t> row_words;
-        const std::size_t array_bytes = static_cast<std::size_t>(count) * static_info::ENTRY_STRIDE;
-        bool bulk_ok = false;
-        if (array_bytes > 0)
-        {
-            row_words.resize(static_cast<std::size_t>(count) * ROW_WORDS);
-            bulk_ok = DMK::memory::read_into(
-                          DMK::Address{array_ptr},
-                          std::span{reinterpret_cast<std::byte *>(row_words.data()), array_bytes}
-            )
-                          .has_value();
-        }
-
-        const auto walk_start = std::chrono::steady_clock::now();
-        std::uint32_t scanned = 0;
-        std::uint32_t index_matched = 0;
-        std::uint32_t pref_matched = 0;
-
-        // Same 128B header copy: covers the hash, the row index, the wrapper-ptr, and an embedded short-name wrapper
-        // with its characters.
-        constexpr std::size_t header_bytes = 0x80;
-        alignas(8) std::uint8_t header[header_bytes];
-
-        // Path-B fallback decode for long names, whose wrapper and characters live outside the header copy.
-        auto decode_long_name = [](std::uintptr_t entry, char *buf, std::size_t cap) -> bool
-        {
-            // entry -> +WRAPPER_PTR_OFF wrapper -> +0x00 string pointer.
-            static constexpr std::ptrdiff_t name_chain[] = {
-                static_cast<std::ptrdiff_t>(WRAPPER_PTR_OFF),
-                0,
-                0,
-            };
-            const auto str_ptr = DMK::memory::walk(DMK::Address{entry}, std::span<const std::ptrdiff_t>{name_chain});
-            if (!str_ptr)
-                return false;
-            const auto ext_len = read_cstr_seh(reinterpret_cast<const void *>(str_ptr->raw()), buf, cap);
-            return ext_len != SIZE_MAX && ext_len > 0;
+            PrefabCatalog entries;
+            std::array<SlotIndices, CARRIER_CHAR_COUNT> sources{};
+            std::unordered_map<std::uintptr_t, std::size_t> by_wrapper;
         };
 
-        char buf[EXT_NAME_MAX + 1] = {0};
-        for (std::uint32_t i = 0; i < count; ++i)
+        std::mutex s_catalog_build_mtx;
+        bool s_waiting_for_items{false};
+        std::shared_mutex s_catalog_mtx;
+        // The part-build hook checks readiness before it stamps a world. It needs no catalog lock for this gate.
+        std::atomic<bool> s_sources_ready{false};
+        std::shared_ptr<const CatalogState> s_catalog;
+        std::array<SlotIndices, CARRIER_CHAR_COUNT> s_targets = []() noexcept
         {
-            const std::uintptr_t entry_ptr =
-                bulk_ok
-                    ? row_words[static_cast<std::size_t>(i) * ROW_WORDS + ROW_DEF_WORD]
-                    : DMK::memory::read<std::uint64_t>(DMK::Address{static_info::def_slot(array_ptr, i)}).value_or(0);
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{entry_ptr}))
-                continue;
-            ++scanned;
+            std::array<SlotIndices, CARRIER_CHAR_COUNT> rows{};
+            rows.fill(EMPTY_SELECTION);
+            return rows;
+        }();
 
-            if (!DMK::memory::read_into(
-                     DMK::Address{entry_ptr},
-                     std::span{reinterpret_cast<std::byte *>(header), header_bytes}
-                )
-                     .has_value())
-                continue;
+        std::atomic<std::uint32_t> s_active_char_idx{0};
 
-            // An entry names its own row. A stale entry layout or row geometry reads a hash or a pointer half there,
-            // which never equals the index.
-            const std::uint32_t row_index = *reinterpret_cast<const std::uint32_t *>(header + ENTRY_ROW_INDEX_OFF);
-            if (row_index != i)
-                continue;
-            ++index_matched;
-
-            const std::uintptr_t entry_wrapper = *reinterpret_cast<const std::uintptr_t *>(header + WRAPPER_PTR_OFF);
-            const std::uint32_t entry_hash = *reinterpret_cast<const std::uint32_t *>(header + ENTRY_HASH_OFF);
-
-            // A short name's wrapper is embedded in the entry, and so are its characters: when both the wrapper and
-            // its string pointer land inside the header copy, the name decodes from the copy with no further read
-            // (Path A). Anything else takes the guarded wrapper chain (Path B).
-            const char *inline_src = nullptr;
-            std::size_t inline_max = 0;
-            if (entry_wrapper >= entry_ptr && entry_wrapper + sizeof(std::uintptr_t) <= entry_ptr + header_bytes)
+        /**
+         * @brief Visit interned prefab keys in the appearance loader.
+         * @details The table at loader +0x50 stores its count at +0x04 and its array of entry pointers at +0x18.
+         *          Each entry pairs the name key at +0x08 with metadata at +0x10. Only the key owns a wrapper.
+         *          The name starts at key +0x18. The visitor must copy any name it retains.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, std::string_view, std::uintptr_t>
+        void visit_loader_prefabs(Visitor &&visit)
+        {
+            constexpr std::size_t table_offset = 0x50;
+            constexpr std::uint32_t max_entries = 100000;
+            const auto holder = s_loader_registry_singleton.load(std::memory_order_acquire);
+            if (!DMK::memory::is_plausible_ptr(DMK::Address{holder}))
+                return;
+            const auto loader = DMK::memory::read<std::uintptr_t>(DMK::Address{holder}).value_or(0);
+            if (!DMK::memory::is_plausible_ptr(DMK::Address{loader}))
+                return;
+            const auto table = loader + table_offset;
+            const auto count = DMK::memory::read<std::uint32_t>(DMK::Address{table + 0x04}).value_or(0);
+            const auto data = DMK::memory::read<std::uintptr_t>(DMK::Address{table + 0x18}).value_or(0);
+            if (count == 0 || count > max_entries || !DMK::memory::is_plausible_ptr(DMK::Address{data}))
             {
-                const std::uintptr_t str =
-                    *reinterpret_cast<const std::uintptr_t *>(header + (entry_wrapper - entry_ptr));
-                if (str >= entry_ptr && str < entry_ptr + header_bytes)
-                {
-                    inline_src = reinterpret_cast<const char *>(header + (str - entry_ptr));
-                    inline_max = static_cast<std::size_t>(entry_ptr + header_bytes - str);
-                }
+                (void)DMK::log().try_log(
+                    DMK::LogLevel::Warning,
+                    "[prefab-swap] Invalid loader table: count={} data={:#x}",
+                    count,
+                    data
+                );
+                return;
             }
 
-            // Prefix gate (only for inline-name entries - skipped for long-name entries that route through Path B
-            // below).
-            if (prefix_len > 0 && inline_src != nullptr && inline_max >= prefix_len &&
-                std::memcmp(inline_src, prefix.data(), prefix_len) != 0)
-                continue;
-            ++pref_matched;
-
-            // Decode name from local header (Path A) or fall back to wrapper-chain (Path B) for long external strings.
-            buf[0] = 0;
-            bool decoded = false;
-            if (inline_src != nullptr)
+            std::vector<std::uintptr_t> entries(count);
+            const auto bulk = DMK::memory::read_into(DMK::Address{data}, std::as_writable_bytes(std::span{entries}));
+            const auto sentinel = s_string_info_vtable.load(std::memory_order_acquire);
+            std::array<char, LOADER_NAME_CAP> buffer;
+            for (std::size_t i = 0; i < count; ++i)
             {
-                const char *src = inline_src;
-                const std::size_t max_len = inline_max;
-                std::size_t L = 0;
-                while (L < max_len && src[L] != 0)
-                    ++L;
-                if (L > 0 && L < max_len)
-                {
-                    bool printable = true;
-                    for (std::size_t k = 0; k < L; ++k)
-                    {
-                        const unsigned char c = static_cast<unsigned char>(src[k]);
-                        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
-                              c == '/' || c == '.' || c == '-'))
-                        {
-                            printable = false;
-                            break;
-                        }
-                    }
-                    if (printable)
-                    {
-                        std::memcpy(buf, src, L);
-                        buf[L] = 0;
-                        decoded = true;
-                    }
-                }
-            }
-            if (!decoded)
-            {
-                if (!decode_long_name(entry_ptr, buf, EXT_NAME_MAX))
+                const auto entry =
+                    bulk ? entries[i]
+                         : DMK::memory::read<std::uintptr_t>(DMK::Address{data + sizeof(std::uintptr_t) * i})
+                               .value_or(0);
+                if (!DMK::memory::is_plausible_ptr(DMK::Address{entry}))
                     continue;
-                // Re-apply prefix filter to long-name entries that dodged the inline-prefix gate above.
-                if (prefix_len > 0 && std::strncmp(buf, prefix.data(), prefix_len) != 0)
+                const auto key = DMK::memory::read<std::uintptr_t>(DMK::Address{entry + 0x08}).value_or(0);
+                if (key == sentinel || !DMK::memory::is_plausible_ptr(DMK::Address{key}))
                     continue;
+                const auto name = static_info::read_name(key + 0x18, buffer);
+                if (!name.empty())
+                    visit(name, key);
             }
-
-            visitor(entry_ptr, buf, entry_wrapper, entry_hash);
         }
 
-        const auto walk_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - walk_start)
-                .count();
-        logger.debug(
-            "[prefab-swap] StringInfo walk: count={} scanned={} index-pass={} prefix-pass={} prefix=\"{}\" ({}ms)",
-            count,
-            scanned,
-            index_matched,
-            pref_matched,
-            prefix.empty() ? std::string_view{"(none)"} : prefix,
-            walk_ms
-        );
+        // A row without a wrapper is a candidate. The loader must supply its exact key before publication.
+        using CatalogRows = std::map<std::string, PrefabEntry, std::less<>>;
 
-        return scanned;
-    }
+        void walk_string_info(CatalogRows &rows)
+        {
+            auto &logger = DMK::log();
+            constexpr std::string_view prefix = "cd_";
+            constexpr auto prefix_len = prefix.size();
+            const auto reg_abs = s_string_info_registry.load(std::memory_order_acquire);
+            if (!DMK::memory::is_plausible_ptr(DMK::Address{reg_abs}))
+                return;
+            const auto registry_ptr = DMK::memory::read<std::uintptr_t>(DMK::Address{reg_abs}).value_or(0);
+            if (!DMK::memory::is_plausible_ptr(DMK::Address{registry_ptr}))
+                return;
 
-    // Heap-walk for partprefabdyeslot-style wrappers, which live in a parallel allocation pool that StringInfo does
-    // not index. Used as the Pass-2 fallback when StringInfo does not carry an entry for a configured name. It is its
-    // own helper so populate_slot_catalogs and apply_selections_to_swap_map both reuse it.
-    //
-    // For each name in `src_names`, it appends matching wrapper addresses to `out_src_by_idx` (ALL matches per name).
-    // For each name in `tgt_names`, it writes the FIRST matching wrapper to `out_tgt_by_idx` (single-substitution
-    // target). The caller passes parallel vectors keyed by index.
-    static void heap_walk_partprefab_for_names(
-        const std::vector<std::string> &src_names,
-        const std::vector<std::string> &tgt_names,
-        std::vector<std::vector<std::uintptr_t>> &out_src_by_idx,
-        std::vector<std::uintptr_t> &out_tgt_by_idx
-    ) noexcept
+            const auto count =
+                DMK::memory::read<std::uint32_t>(DMK::Address{registry_ptr + static_info::COUNT_OFFSET}).value_or(0);
+            const auto array_ptr =
+                DMK::memory::read<std::uint64_t>(DMK::Address{registry_ptr + static_info::ENTRY_ARRAY_OFFSET})
+                    .value_or(0);
+            if (count < MIN_PLAUSIBLE_COUNT || count > MAX_PLAUSIBLE_COUNT ||
+                !DMK::memory::is_plausible_ptr(DMK::Address{array_ptr}))
+                return;
+            // StringInfo uses the empty-name sentinel on each row. A different value suggests a stale registry.
+            static std::atomic<bool> s_registry_type_checked{false};
+            const auto empty_name = s_string_info_vtable.load(std::memory_order_acquire);
+            if (empty_name != 0 && !s_registry_type_checked.exchange(true, std::memory_order_acq_rel))
+            {
+                const auto first_name =
+                    DMK::memory::read<std::uintptr_t>(DMK::Address{static_info::name_slot(array_ptr, 0)}).value_or(0);
+                if (first_name == empty_name)
+                {
+                    (void)logger.log_noexcept(DMK::LogLevel::Debug, "[prefab-swap] StringInfo row sentinel matched");
+                }
+                else
+                {
+                    (void)logger.try_log(
+                        DMK::LogLevel::Warning,
+                        "[prefab-swap] StringInfo registry {:#x} has row name {:#x}, expected sentinel {:#x}",
+                        registry_ptr,
+                        first_name,
+                        empty_name
+                    );
+                }
+            }
+
+            // A fault in one row must not hide other readable rows.
+            constexpr std::size_t row_words = static_info::ENTRY_STRIDE / sizeof(std::uintptr_t);
+            constexpr auto def_word = static_cast<std::size_t>(static_info::DEF_OFFSET) / sizeof(std::uintptr_t);
+            static_assert(static_info::ENTRY_STRIDE % sizeof(std::uintptr_t) == 0);
+            static_assert(static_info::DEF_OFFSET % sizeof(std::uintptr_t) == 0);
+            std::vector<std::uintptr_t> words(static_cast<std::size_t>(count) * row_words);
+            const auto bulk = DMK::memory::read_into(DMK::Address{array_ptr}, std::as_writable_bytes(std::span{words}));
+
+            const auto walk_start = std::chrono::steady_clock::now();
+            std::uint32_t scanned = 0;
+            std::uint32_t index_matched = 0;
+            std::uint32_t pref_matched = 0;
+
+            // A short string can live inside the definition. Copy the header once and check each relative
+            // offset before it indexes the copy. Longer strings use the same wrapper chain in game memory.
+            constexpr std::size_t header_bytes = 0x80;
+            std::array<std::byte, header_bytes> header;
+            std::array<char, EXT_NAME_MAX> buffer;
+            for (std::uint32_t i = 0; i < count; ++i)
+            {
+                const std::uintptr_t entry_ptr =
+                    bulk ? words[static_cast<std::size_t>(i) * row_words + def_word]
+                         : DMK::memory::read<std::uint64_t>(DMK::Address{static_info::def_slot(array_ptr, i)})
+                               .value_or(0);
+                if (!DMK::memory::is_plausible_ptr(DMK::Address{entry_ptr}))
+                    continue;
+                ++scanned;
+
+                if (!DMK::memory::read_into(DMK::Address{entry_ptr}, header))
+                    continue;
+                std::uint32_t row_index{};
+                std::memcpy(&row_index, header.data() + ENTRY_ROW_INDEX_OFF, sizeof(row_index));
+                if (row_index != i)
+                    continue;
+                ++index_matched;
+
+                std::uintptr_t wrapper{};
+                std::memcpy(&wrapper, header.data() + WRAPPER_PTR_OFF, sizeof(wrapper));
+                if (!DMK::memory::is_plausible_ptr(DMK::Address{wrapper}))
+                    continue;
+
+                std::string_view name;
+                const auto offset = wrapper - entry_ptr;
+                if (offset <= header.size() - sizeof(std::uintptr_t))
+                {
+                    std::uintptr_t address{};
+                    std::memcpy(&address, header.data() + offset, sizeof(address));
+                    const auto start = address - entry_ptr;
+                    if (start < header.size())
+                    {
+                        const std::string_view tail{
+                            reinterpret_cast<const char *>(header.data() + start),
+                            header.size() - start
+                        };
+                        if (tail.size() >= prefix_len && !tail.starts_with(prefix))
+                            continue;
+                        if (const auto end = tail.find('\0'); end != std::string_view::npos)
+                            name = tail.substr(0, end);
+                    }
+                }
+                if (name.empty())
+                {
+                    const auto address = DMK::memory::read<std::uintptr_t>(DMK::Address{wrapper}).value_or(0);
+                    name = static_info::read_name(address, buffer);
+                }
+                if (!name.starts_with(prefix))
+                    continue;
+                ++pref_matched;
+                rows[std::string{name}].wrappers.push_back(wrapper);
+            }
+
+            const auto walk_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - walk_start)
+                    .count();
+            (void)logger.try_log(
+                DMK::LogLevel::Debug,
+                "[prefab-swap] StringInfo walk: count={} scanned={} index-pass={} prefix-pass={} prefix=\"{}\" ({}ms)",
+                count,
+                scanned,
+                index_matched,
+                pref_matched,
+                prefix,
+                walk_ms
+            );
+        }
+    } // namespace
+
+    void for_each_loader_prefab_name(const std::function<void(std::string_view)> &visit)
     {
-        if (src_names.size() != out_src_by_idx.size() || tgt_names.size() != out_tgt_by_idx.size())
-            return;
-        const auto process_range = DMK::Region::whole_process();
-        const std::uintptr_t addrEnd = process_range.end().raw();
-        std::uintptr_t addr = process_range.base.raw();
-        while (addr < addrEnd)
-        {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0)
-                break;
-            const auto region_base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-            const auto region_size = mbi.RegionSize;
-            const bool committed = (mbi.State == MEM_COMMIT);
-            const bool writable = (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) != 0;
-            const bool guarded = (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0;
-            if (committed && writable && !guarded && region_size >= 0x40 && region_size < 0x40000000ULL)
-            {
-                const auto end = region_base + region_size - 0x40;
-                for (std::uintptr_t p = region_base; p < end; p += 8)
-                {
-                    const auto v = DMK::memory::read<std::uint64_t>(DMK::Address{p}).value_or(0);
-                    if (v != p + 0x18)
-                        continue;
-                    const auto len = DMK::memory::read<std::uint32_t>(DMK::Address{p + 8}).value_or(0);
-                    if (len == 0 || len >= EXT_NAME_MAX)
-                        continue;
-                    char nameBuf[EXT_NAME_MAX + 1] = {0};
-                    const auto rlen = read_cstr_seh(reinterpret_cast<const void *>(p + 0x18), nameBuf, EXT_NAME_MAX);
-                    if (rlen == SIZE_MAX || rlen != len)
-                        continue;
-
-                    for (std::size_t k = 0; k < src_names.size(); ++k)
-                    {
-                        if (!src_names[k].empty() && std::strcmp(nameBuf, src_names[k].c_str()) == 0)
-                            out_src_by_idx[k].push_back(p);
-                    }
-                    for (std::size_t k = 0; k < tgt_names.size(); ++k)
-                    {
-                        if (out_tgt_by_idx[k] == 0 && !tgt_names[k].empty() &&
-                            std::strcmp(nameBuf, tgt_names[k].c_str()) == 0)
-                            out_tgt_by_idx[k] = p;
-                    }
-                }
-            }
-            addr = region_base + region_size;
-            if (region_size == 0)
-                break;
-        }
+        if (visit)
+            visit_loader_prefabs([&](std::string_view name, std::uintptr_t) { visit(name); });
     }
 
     /**
-     * @brief True when `stem` is a RENDER VARIANT of `src_stem` - the same item, drawn differently.
-     *
-     * A helm does not render under its base prefab name. The engine picks an `_indexNN` variant at assembly time
-     * (hair/head state drives the choice), so a registration of the base name alone leaves the wrapper that reaches
-     * the chokepoint unmatched and the swap silently does nothing. Boots, gloves, chest and cloak do render under
-     * their base name, which is why helm was the only slot that failed.
-     *
-     * The match must stay narrow. A bare prefix test also captures `hel_0122_01_index01_dd`, which is a DIFFERENT
-     * item (Lardein) that merely shares the `hel_0122` prefix - an inserted `_NN` before `_index` marks a separate
-     * item, not a variant. So only these forms count:
-     *   <stem>                  the base itself
-     *   <stem>_indexNN          render variant, optionally with a trailing _c / _d / _dd
-     *   <stem>_c / <stem>_d     hair-covered / uncovered pair
+     * @brief Accept only the base mesh and its hair or head variants.
+     * @details An extra number before the index identifies another item. A prefix match alone admits that item.
      */
-    [[nodiscard]] static bool is_render_variant_of(const std::string &stem, const std::string &src_stem) noexcept
+    [[nodiscard]] static bool is_render_variant_of(std::string_view stem, std::string_view src_stem) noexcept
     {
         if (src_stem.empty())
             return false;
@@ -1104,7 +880,7 @@ namespace Transmog::prefab_wrapper_swap
      * @brief @p name with its side token replaced by @p side.
      * @return The rewritten name, or empty when @p name carries no side token.
      */
-    static std::string with_side_suffix(std::string_view name, std::string_view side) noexcept
+    static std::string with_side_suffix(std::string_view name, std::string_view side)
     {
         const auto cur = side_suffix_of(name);
         if (cur.empty() || side.empty())
@@ -1129,10 +905,10 @@ namespace Transmog::prefab_wrapper_swap
      *          wearer's REAL body emits. That tolerates a body-swap mod whose rig differs from the character's
      *          name-derived default.
      */
-    static std::string rig_stripped_stem(const std::string &name) noexcept
+    static std::string_view rig_stripped_stem(std::string_view name) noexcept
     {
         constexpr std::string_view k_pfx = "cd_";
-        if (name.size() < k_pfx.size() || name.compare(0, k_pfx.size(), k_pfx) != 0)
+        if (name.size() <= k_pfx.size() || !name.starts_with(k_pfx))
             return {};
         const std::size_t rig_start = k_pfx.size();
         if (name[rig_start] != 'p') // body-rig tokens all start with 'p' (phm/phw/pom/pgm/pfw/...)
@@ -1150,204 +926,137 @@ namespace Transmog::prefab_wrapper_swap
         return name.substr(idx_end + 1);
     }
 
-    // Runtime source-seed for a slot's body-mesh swap. Derives the carrier item's rig mesh name from its item_id at
-    // runtime (variant_meshes_for_item -> the descriptor's variant list), in place of a hardcoded prefab column in
-    // carrier_defaults. Returns the first rig-shaped mesh - which rig comes first is irrelevant, since the
-    // rig-stripped stem is what the sibling registration keys on, and every rig of the item shares that stem. Empty
-    // when the carrier item_name is unset/unresolved or the registries are not ready yet, in which case callers fall
-    // back to the per-char selection seed.
-    static std::string carrier_source_seed(Transmog::CarrierChar cc, Transmog::TransmogSlot slot) noexcept
+    namespace
     {
-        const char *item_nm = Transmog::carrier_for(cc, slot).item_name;
-        if (!item_nm || item_nm[0] == '\0')
-            return {};
-        const auto id_opt = Transmog::ItemNameTable::instance().id_of(item_nm);
-        if (!id_opt)
-            return {};
-        // Prefer a body-rig mesh - its rig-stripped stem drives the sibling (per-body) registration. But fall back to
-        // the FIRST mesh for non-body-rig carriers: a Lantern emits the cd_t0000_ prop family (e.g.
-        // cd_t0000_lantern_0003), which has no rig prefix so its stem is empty, yet the mesh name is still a valid,
-        // resolvable source (it registers as its own source, with no rig siblings). Without this fallback such carriers
-        // resolve to no source at all.
-        std::string first_mesh;
-        for (const auto &mesh : Transmog::variant_meshes_for_item(*id_opt))
+        [[nodiscard]] int index_of(const PrefabCatalog &catalog, std::string_view name) noexcept
         {
-            if (first_mesh.empty())
-                first_mesh = mesh;
-            if (!rig_stripped_stem(mesh).empty())
-                return mesh;
+            const auto it = std::ranges::lower_bound(catalog, name, {}, &PrefabEntry::name);
+            return it != catalog.end() && it->name == name ? static_cast<int>(it - catalog.begin()) : -1;
         }
-        return first_mesh;
-    }
 
-    // Seed the per-character default SOURCE selections (s_sel_src_idx_per_char / s_sel_src_idx) from each carrier's
-    // runtime variant meshes. Idempotent and cheap once done. GATED on ItemNameTable readiness: carrier_source_seed
-    // resolves the carrier item_name -> item_id -> variant list, and the name table finishes building on a deferred
-    // worker AFTER populate_slot_catalogs runs. A seed inside populate therefore silently no-ops. That leaves the
-    // picker with no default source, so has_any_selection() stays false and the swap can never activate. Instead this
-    // runs from the activation gate and from the picker read, so it lands the moment the table is ready. It never
-    // overwrites a slot already seeded or user-picked, and it runs at most one full pass.
-    static void ensure_default_sources_seeded() noexcept
-    {
-        static std::atomic<bool> s_sources_seeded{false};
-        if (s_sources_seeded.load(std::memory_order_acquire))
-            return;
-        if (!s_catalog_populated.load(std::memory_order_acquire) || !Transmog::ItemNameTable::instance().ready())
-            return; // retry on a later call once BOTH the catalog and the name table exist
-
-        constexpr std::size_t slot_n = static_cast<std::size_t>(Transmog::TransmogSlot::Count);
-        auto &logger = DMK::log();
-        const auto &active_char = Transmog::PresetManager::instance().active_character();
-        const auto seed_char = Transmog::carrier_char_from_name(active_char).value_or(Transmog::CarrierChar::Kliff);
-        std::size_t seeded_count = 0;
+        /**
+         * @brief Resolve the carrier once per character and slot, outside the apply and overlay paths.
+         * @details Prefer the first rig mesh. A prop such as a lantern can lack a rig prefix.
+         *          If only another rig is resident, its stem still identifies the same carrier.
+         */
+        [[nodiscard]] int carrier_source_seed(const PrefabCatalog &catalog, CarrierChar character, TransmogSlot slot)
         {
-            std::scoped_lock lk(s_catalog_mtx);
-            if (s_sources_seeded.load(std::memory_order_relaxed))
-                return; // another caller won the race and already seeded - avoid a duplicate pass + log line
-            // Seed every protagonist's row from their OWN carrier so per-body prefab families (cd_phm vs cd_phw) do
-            // not cross-talk. A later set_active_char_idx hydrates the globals from a meaningful row.
-            for (std::size_t ci = 0; ci < Transmog::CARRIER_CHAR_COUNT; ++ci)
+            const auto *name = carrier_for(character, slot).item_name;
+            if (!name || *name == '\0')
+                return -1;
+            const auto id = ItemNameTable::instance().id_of(name);
+            if (!id)
+                return -1;
+
+            const auto meshes = variant_meshes_for_item(*id);
+            if (meshes.empty())
+                return -1;
+            for (const auto &mesh : meshes)
             {
-                const auto cc = static_cast<Transmog::CarrierChar>(ci);
-                for (std::size_t i = 0; i < slot_n; ++i)
+                const auto stem = rig_stripped_stem(mesh);
+                if (stem.empty())
+                    continue;
+                const int exact = index_of(catalog, mesh);
+                if (exact >= 0)
+                    return exact;
+                for (std::size_t i = 0; i < catalog.size(); ++i)
                 {
-                    if (s_sel_src_idx_per_char[ci][i] >= 0)
-                        continue; // already chosen (seeded earlier or user-picked)
-                    const std::string src = carrier_source_seed(cc, static_cast<Transmog::TransmogSlot>(i));
-                    if (src.empty())
-                        continue; // no carrier item_name, or item/registries not resolvable - leave for a later pass
-                    const auto &cat = s_slot_catalogs[i];
-                    int found_idx = -1;
-                    for (std::size_t k = 0; k < cat.size(); ++k)
-                        if (cat[k].name == src)
-                        {
-                            found_idx = static_cast<int>(k);
-                            break;
-                        }
-                    // Body-swap resilience: if the derived rig prefab is not resident, seed from any resident rig
-                    // sibling sharing the same mesh stem so the picker still shows a meaningful default source.
-                    if (found_idx < 0)
-                    {
-                        const std::string stem = rig_stripped_stem(src);
-                        if (!stem.empty())
-                            for (std::size_t k = 0; k < cat.size(); ++k)
-                                if (rig_stripped_stem(cat[k].name) == stem)
-                                {
-                                    found_idx = static_cast<int>(k);
-                                    logger.trace(
-                                        "[prefab-swap] seed char[{}] slot[{}] carrier mesh \"{}\" not "
-                                        "resident - seeding rig sibling \"{}\" (stem \"{}\")",
-                                        ci,
-                                        i,
-                                        src,
-                                        cat[k].name,
-                                        stem
-                                    );
-                                    break;
-                                }
-                    }
-                    if (found_idx >= 0)
-                    {
-                        s_sel_src_idx_per_char[ci][i] = found_idx;
-                        ++seeded_count;
-                    }
+                    if (rig_stripped_stem(catalog[i].name) == stem)
+                        return static_cast<int>(i);
                 }
+                return -1;
             }
-            // Mirror the active character's row into the globals the UI reads.
-            const auto seed_bucket = static_cast<std::size_t>(seed_char);
-            for (std::size_t i = 0; i < slot_n; ++i)
-                if (s_sel_src_idx[i] < 0)
-                    s_sel_src_idx[i] = s_sel_src_idx_per_char[seed_bucket][i];
-            s_sources_seeded.store(true, std::memory_order_release);
+            return index_of(catalog, meshes.front());
         }
-        logger.info(
-            "[prefab-swap] seeded {} default source selection(s) from runtime carrier meshes across {} "
-            "character(s), active='{}' (ItemNameTable ready)",
-            seeded_count,
-            Transmog::CARRIER_CHAR_COUNT,
-            active_char
-        );
-    }
-
-    // Per-slot catalog API
+    } // namespace
 
     bool is_catalog_populated() noexcept
     {
-        return s_catalog_populated.load(std::memory_order_acquire);
+        std::shared_lock lock(s_catalog_mtx);
+        return s_catalog != nullptr;
     }
 
-    const std::vector<PrefabEntry> &slot_catalog(Transmog::TransmogSlot slot) noexcept
+    std::shared_ptr<const PrefabCatalog> catalog_snapshot() noexcept
     {
-        // Static empty fallback so the reference return is always valid, even before the catalog is populated.
-        static const std::vector<PrefabEntry> s_empty;
-        const auto idx = static_cast<std::size_t>(slot);
-        if (idx >= s_slot_catalogs.size())
-            return s_empty;
-        return s_slot_catalogs[idx];
+        std::shared_lock lock(s_catalog_mtx);
+        if (!s_catalog)
+            return {};
+        return {s_catalog, &s_catalog->entries};
     }
 
-    int selection_src_index(Transmog::TransmogSlot slot) noexcept
+    bool has_carrier_source(TransmogSlot slot) noexcept
     {
-        ensure_default_sources_seeded(); // land source defaults so the picker shows them once the name table is ready
-        const auto idx = static_cast<std::size_t>(slot);
-        if (idx >= s_sel_src_idx.size())
-            return -1;
-        return s_sel_src_idx[idx];
+        const auto index = static_cast<std::size_t>(slot);
+        std::shared_lock lock(s_catalog_mtx);
+        const auto character = s_active_char_idx.load(std::memory_order_acquire);
+        return s_catalog && character != 0 && index < SLOT_COUNT && s_catalog->sources[character - 1][index] >= 0;
     }
 
-    int selection_tgt_index(Transmog::TransmogSlot slot) noexcept
+    std::shared_ptr<const PrefabEntry> selected_prefab(TransmogSlot slot) noexcept
     {
-        const auto idx = static_cast<std::size_t>(slot);
-        if (idx >= s_sel_tgt_idx.size())
-            return -1;
-        return s_sel_tgt_idx[idx];
+        const auto index = static_cast<std::size_t>(slot);
+        std::shared_lock lock(s_catalog_mtx);
+        const auto character = s_active_char_idx.load(std::memory_order_acquire);
+        if (!s_catalog || character == 0 || index >= SLOT_COUNT)
+            return {};
+        const auto target = s_targets[character - 1][index];
+        if (target < 0)
+            return {};
+        return {s_catalog, &s_catalog->entries[target]};
     }
 
-    void set_selection(
-        Transmog::TransmogSlot slot,
-        int src_idx,
-        int tgt_idx,
-        std::string_view site,
-        std::uint32_t char_idx_for
-    ) noexcept
+    bool select_prefab(TransmogSlot slot, std::string_view name) noexcept
     {
-        const auto idx = static_cast<std::size_t>(slot);
-        if (idx >= s_sel_src_idx.size())
+        const auto index = static_cast<std::size_t>(slot);
+        std::scoped_lock lock(s_catalog_mtx);
+        const auto character = s_active_char_idx.load(std::memory_order_acquire);
+        if (!s_catalog || character == 0 || index >= SLOT_COUNT)
+            return false;
+        // The popup can still hold an older snapshot. A lost row must leave the current pick intact.
+        const auto target = index_of(s_catalog->entries, name);
+        if (target < 0)
+            return false;
+        s_targets[character - 1][index] = target;
+        return true;
+    }
+
+    void clear_selection(TransmogSlot slot) noexcept
+    {
+        const auto index = static_cast<std::size_t>(slot);
+        std::scoped_lock lock(s_catalog_mtx);
+        const auto character = s_active_char_idx.load(std::memory_order_acquire);
+        if (character != 0 && index < SLOT_COUNT)
+            s_targets[character - 1][index] = -1;
+    }
+
+    void restore_selections(std::uint32_t character, const std::array<std::string_view, SLOT_COUNT> &names) noexcept
+    {
+        if (character == 0 || character > CARRIER_CHAR_COUNT)
             return;
-        // Clamp to catalog bounds. -1 is explicitly allowed for "unset".
-        const auto cat_size = static_cast<int>(s_slot_catalogs[idx].size());
-        if (src_idx < -1 || src_idx >= cat_size)
-            src_idx = -1;
-        if (tgt_idx < -1 || tgt_idx >= cat_size)
-            tgt_idx = -1;
-        s_sel_src_idx[idx] = src_idx;
-        s_sel_tgt_idx[idx] = tgt_idx;
-        // Mirror the write into the active character's per-char row so `apply_selections_to_swap_map` retains it when
-        // the user switches the editing character. Idx 0 (no character bound yet) is a no-op - the globals carry the
-        // boot-time defaults until PresetManager::apply_to_state runs and binds a row.
-        // Prefer the bucket the CALLER named. A re-read of the bound character re-samples a global that another
-        // thread mutates, so a per-slot restore loop can begin on one character's row and finish on another's -
-        // which registers one character's prefab picks as another's targets.
-        const auto char_idx = (char_idx_for != 0) ? char_idx_for : s_active_char_idx.load(std::memory_order_acquire);
-        if (char_idx >= 1 && char_idx <= 3)
+        auto targets = EMPTY_SELECTION;
         {
-            const auto bucket = static_cast<std::size_t>(char_idx - 1);
-            s_sel_src_idx_per_char[bucket][idx] = src_idx;
-            s_sel_tgt_idx_per_char[bucket][idx] = tgt_idx;
-
-            // Record only REAL writes to a per-character target row, at TRACE, with the name the index resolves to
-            // and the caller that asked for it. Those two together are what makes a cross-character write findable:
-            // the row being poisoned, and who poisoned it. The CLEARED case is deliberately silent - a restore loop
-            // clears every slot each time and buries the signal.
-            if (tgt_idx >= 0 && tgt_idx < cat_size)
+            std::scoped_lock lock(s_catalog_mtx);
+            if (s_catalog)
             {
-                DMK::log().trace(
-                    "[prefab-swap] sel-write bucket char[{}] slot[{}] tgt={} \"{}\" from={}",
-                    bucket,
-                    idx,
-                    tgt_idx,
-                    s_slot_catalogs[idx][tgt_idx].name,
-                    site
+                for (std::size_t i = 0; i < names.size(); ++i)
+                {
+                    if (!names[i].empty())
+                        targets[i] = index_of(s_catalog->entries, names[i]);
+                }
+            }
+            s_targets[character - 1] = targets;
+        }
+        for (std::size_t i = 0; i < targets.size(); ++i)
+        {
+            if (targets[i] >= 0)
+            {
+                (void)DMK::log().try_log(
+                    DMK::LogLevel::Trace,
+                    "[prefab-swap] preset char[{}] slot[{}] tgt={} \"{}\"",
+                    character - 1,
+                    i,
+                    targets[i],
+                    names[i]
                 );
             }
         }
@@ -1355,38 +1064,17 @@ namespace Transmog::prefab_wrapper_swap
 
     void set_active_char_idx(std::uint32_t idx) noexcept
     {
-        if (idx > 3)
-            idx = 0;
-        const auto prev = s_active_char_idx.exchange(idx, std::memory_order_acq_rel);
-        if (idx == prev || idx == 0)
-            return;
-        // Hydrate the globals (the "active editing view") from the newly-bound character's row so subsequent UI reads
-        // (selection_src_index / selection_tgt_index) reflect that character's selections rather than the previous
-        // one's.
-        ensure_default_sources_seeded(); // seed the per-char source rows before hydrating the globals from one
-        const auto bucket = static_cast<std::size_t>(idx - 1);
-        s_sel_src_idx = s_sel_src_idx_per_char[bucket];
-        s_sel_tgt_idx = s_sel_tgt_idx_per_char[bucket];
+        s_active_char_idx.store(idx <= CARRIER_CHAR_COUNT ? idx : 0, std::memory_order_release);
     }
 
     void reset_per_char_state() noexcept
     {
-        // Clear ONLY the stale-after-arena-flip state:
-        //   - s_active_char_idx so the next set_active_char_idx forces a fresh hydrate.
-        //   - The active editing-view globals so the next apply_to_state's set_selection loop reads sane cur_src values
-        //     after re-hydration.
-        //   - s_swap_map_per_char and s_target_wrappers_per_char because their wrapper addresses point into
-        //     the previous
-        //     arena. If the natpipe hook fires against them, they either no-op (best case) or crash on dereference.
-        //
-        // The per-char `s_sel_src_idx_per_char` / `s_sel_tgt_idx_per_char` rows are CATALOG INDICES, not wrapper
-        // pointers. Catalog re-population (populate_slot_catalogs) preserves entry names, so the indices stay
-        // meaningful. If you wipe them here, you un-seed the per-character src defaults. The next post-save-load apply
-        // then sees an empty src column, has_any_selection() returns false, and the swap map never reactivates. The
-        // user reloads into "carrier visual only" instead of the picked prefab.
-        s_active_char_idx.store(0, std::memory_order_release);
-        s_sel_src_idx = INITIAL_SELECTION_INDICES;
-        s_sel_tgt_idx = INITIAL_SELECTION_INDICES;
+        // Wrapper addresses expire with the world. Picks survive until the preset replaces them.
+        set_active_char_idx(0);
+        {
+            std::scoped_lock lock(s_target_table_stamp_mtx);
+            s_target_table_char_idx = 0;
+        }
         std::scoped_lock lk(s_map_mtx);
         for (auto &m : s_swap_map_per_char)
             m.clear();
@@ -1394,6 +1082,12 @@ namespace Transmog::prefab_wrapper_swap
             s.clear();
         for (auto &s : s_direct_fakes_per_char)
             s.clear();
+        for (auto &row : s_pending_stale_per_char)
+            row.clear();
+        for (auto &row : s_slot_target_wrapper_per_char)
+            std::ranges::fill(row, 0);
+        for (auto &row : s_slot_side_target_wrapper_per_char)
+            std::ranges::fill(row, 0);
         {
             std::scoped_lock lk2(s_body_map_mtx);
             s_body_to_char.clear(); // body pointers point into the previous arena - drop the learned a1->bucket map
@@ -1401,55 +1095,17 @@ namespace Transmog::prefab_wrapper_swap
         s_maps_retained.store(false, std::memory_order_release);
     }
 
-    int adopt_into_slot_and_select(
-        Transmog::TransmogSlot into_slot,
-        Transmog::TransmogSlot from_slot,
-        int from_idx
-    ) noexcept
-    {
-        const auto into = static_cast<std::size_t>(into_slot);
-        const auto from = static_cast<std::size_t>(from_slot);
-        if (into >= s_slot_catalogs.size())
-            return -1;
-        if (from >= s_slot_catalogs.size())
-            return -1;
-        if (from_idx < 0)
-            return -1;
-        std::scoped_lock lk(s_catalog_mtx);
-        if (static_cast<std::size_t>(from_idx) >= s_slot_catalogs[from].size())
-            return -1;
-        const auto entry = s_slot_catalogs[from][from_idx]; // copy
-        // Dedup by name in into_slot's catalog.
-        auto &dst = s_slot_catalogs[into];
-        int existing = -1;
-        for (std::size_t i = 0; i < dst.size(); ++i)
-        {
-            if (dst[i].name == entry.name)
-            {
-                existing = static_cast<int>(i);
-                break;
-            }
-        }
-        const int new_idx = (existing >= 0) ? existing : (dst.push_back(entry), static_cast<int>(dst.size() - 1));
-        s_sel_tgt_idx[into] = new_idx;
-        return new_idx;
-    }
-
     bool has_any_selection() noexcept
     {
-        ensure_default_sources_seeded(); // land the source defaults if the name table became ready since populate
-        for (std::size_t i = 0; i < s_sel_src_idx.size(); ++i)
+        std::shared_lock lock(s_catalog_mtx);
+        const auto character = s_active_char_idx.load(std::memory_order_acquire);
+        for (std::size_t i = 0; i < SLOT_COUNT; ++i)
         {
-            // Explicit pick: the user chose a prefab for this slot.
-            if (s_sel_src_idx[i] >= 0 && s_sel_tgt_idx[i] >= 0)
+            if (s_catalog && character != 0 && s_catalog->sources[character - 1][i] >= 0 &&
+                s_targets[character - 1][i] >= 0)
                 return true;
 
-            // Derivable pick: the slot carries a target ITEM, whose prefab apply_selections_to_swap_map resolves.
-            //
-            // Without this the gate is unreachable for ordinary item transmog - an item-only slot has no target
-            // INDEX, so the caller returns before the swap map is ever built and the derivation cannot run. The
-            // source side is not required here: it is resolved later from the carrier at runtime, and a slot that
-            // still fails to resolve is reported and skipped there.
+            // Item-only slots derive their target when the apply plan resolves each item.
             const auto &m = Transmog::slot_mappings()[i];
             if (m.active && m.target_item_id != 0)
                 return true;
@@ -1457,605 +1113,212 @@ namespace Transmog::prefab_wrapper_swap
         return false;
     }
 
-    // Loader-registry enumeration (NPC body-mesh pickup)
-    //
-    // The StringInfo registry (s_string_info_registry) holds the prefab wrappers that are *currently resident* in the
-    // player-character pipeline (typically the player's loaded set). Body-mesh prefabs for NPCs (cd_nh*) and
-    // unloaded player variants live in a SECOND registry: the AppearanceTableLoader's own name table at
-    // s_loader_registry_singleton + 0x50 (the singleton is dereferenced once at boot).
-    //
-    // Layout:
-    //   table_struct = *(QWORD*)s_loader_registry_singleton + 0x50
-    //     +0x00 bucket_count u32
-    //     +0x04 count        u32
-    //     +0x08 capacity     u32
-    //     +0x10 bucket_array
-    //     +0x18 data_array_ptr -> pointer[count]
-    //
-    //   data_array[i] -> entry_struct (24 bytes typical)
-    //     +0x00 hash u32 + region u32
-    //     +0x08 key_wrapper_ptr (interned-name wrapper)
-    //     +0x10 value_wrapper_ptr (the partprefabdyeslot wrapper our
-    //                              hook substitutes - this is the
-    //                              one we want to add to the catalog)
-    //
-    //   wrapper_ptr (+0x10 in entry):
-    //     +0x00 ptr-to-self+0x18 (string interner self-pointer)
-    //     +0x08 length u32
-    //     +0x0C hash u32
-    //     +0x18 inline NUL-terminated name
-    //
-    // Naming convention difference vs StringInfo:
-    //   File path : cd_nhw_00_no_ub_00_20027  (with _00_ markers)
-    //   Reg key   : cd_nhw_no_ub_20027        (no _00_ markers)
-    // Slot classification needs to handle BOTH forms - we look for the bare slot tag (`_hel_`, `_ub_`, `_cloak_`,
-    // `_hand_`, `_foot_`) rather than the `_<tag>_00_` form used by StringInfo entries.
-    //
-    // Wrappers from this registry merge into existing catalog entries by name (deduped + sorted within each
-    // PrefabEntry's wrappers vector). Names not yet in the catalog are inserted as fresh entries with the registry
-    // wrapper as the sole instance. The singleton itself resolves into s_loader_registry_singleton at init(). The +0x50
-    // offset walks into the table struct: a stable game-ABI offset, kept literal.
-    constexpr std::size_t LOADER_REGISTRY_TABLE_OFF = 0x50;
-
-    static std::size_t enumerate_loader_registry_into_catalog() noexcept
+    namespace
     {
-        auto &logger = DMK::log();
-        const auto walk_start = std::chrono::steady_clock::now();
-        constexpr std::size_t slot_n = static_cast<std::size_t>(Transmog::TransmogSlot::Count);
-
-        // Slot tag substrings (BARE form - the registry uses no `_00_` markers). Each row is a null-terminated list
-        // of substring patterns. An entry joins the slot if ANY pattern matches. The classifier loop OR's across
-        // patterns AND across slots (a 1H sword name lands in MainHand AND OffHand AND SubWeapon's catalog, a ring
-        // lands in both Ring1 and Ring2). Single-tag rows still work. Trailing nullptrs terminate the list.
-        //
-        // Gendered weapon slots accept BOTH `_phm_*` (male model) and `_phw_*` (female model) prefixes so Damiane's
-        // `cd_phw_01_*` weapons land in the same catalogs Kliff's `cd_phm_01_*` counterparts do. Without this the
-        // secondary-paired and female-character weapon catalogs end up empty and src seeding fails (which hides the
-        // Prefabs picker checkbox). Ranged covers bows (_04_), pistols (_06_), and cannons (_13_) for the
-        // cross-character ranged families captured in carrier_defaults.hpp.
-        static constexpr std::size_t slot_tag_max = 8;
-        static constexpr const char *slot_tag_patterns[slot_n][slot_tag_max] = {
-            {"_hel_", nullptr},                                                                // Helm
-            {"_ub_", nullptr},                                                                 // Chest
-            {"_cloak_", nullptr},                                                              // Cloak
-            {"_hand_", nullptr},                                                               // Gloves
-            {"_foot_", nullptr},                                                               // Boots
-            {"_earring_", nullptr},                                                            // Earring1
-            {"_earring_", nullptr},                                                            // Earring2
-            {"_necklace_", nullptr},                                                           // Necklace
-            {"_ring_", nullptr},                                                               // Ring1 (paired)
-            {"_ring_", nullptr},                                                               // Ring2
-            {"_lantern_", nullptr},                                                            // Lantern
-            {"_glasses_", nullptr},                                                            // Glasses
-            {"_mask_00_", nullptr},                                                            // Mask
-            {"_bag_0", nullptr},                                                               // Backpack
-            {"_rinkband_", nullptr},                                                           // Bracelet
-            {"_phm_01_", "_phw_01_", nullptr},                                                 // MainHand
-            {"_phm_01_", "_phw_01_", "_03_shield_", nullptr},                                  // OffHand (1H + shields)
-            {"_phm_04_", "_phw_04_", "_phm_06_", "_phw_06_", "_phm_13_", "_phw_13_", nullptr}, // Ranged
-            {"_phm_01_dagger_", "_phw_01_dagger_", nullptr},                                   // SubWeapon
-            {"_phm_02_", "_phw_02_", nullptr},                                                 // TwoHandWeapon
-            {nullptr},                                                                         // Tool (family unknown)
-            {"_phm_01_", "_phw_01_", "_03_shield_", nullptr},                                  // OffHand2 (1H+shield)
-            {"_phm_04_", "_phw_04_", "_phm_06_", "_phw_06_", "_phm_13_", "_phw_13_", nullptr}, // Ranged2
-        };
-
-        // Snapshot resolved sentinel (one atomic load per scan).
-        const auto vtable_sentinel = s_string_info_vtable.load(std::memory_order_acquire);
-
-        const auto singleton_abs = s_loader_registry_singleton.load(std::memory_order_acquire);
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{singleton_abs}))
+        /// Match the loader's short names, which can omit the rig index and other StringInfo markers.
+        [[nodiscard]] bool has_loader_tag(std::string_view name) noexcept
         {
-            logger.warning("[prefab-swap] Loader registry singleton not resolved - skip enumeration");
-            return 0;
-        }
-        const auto singleton_ptr = DMK::memory::read<std::uint64_t>(DMK::Address{singleton_abs}).value_or(0);
-        if (!DMK::memory::is_plausible_ptr(DMK::Address{singleton_ptr}))
-        {
-            logger.warning(
-                "[prefab-swap] Loader registry singleton @0x{:X} unreadable - skip enumeration",
-                singleton_abs
-            );
-            return 0;
-        }
-        const std::uintptr_t table_struct = singleton_ptr + LOADER_REGISTRY_TABLE_OFF;
-
-        const auto count = DMK::memory::read<std::uint32_t>(DMK::Address{table_struct + 0x04}).value_or(0);
-        const auto data_array_ptr = DMK::memory::read<std::uint64_t>(DMK::Address{table_struct + 0x18}).value_or(0);
-        if (count == 0 || count > 100000 || !DMK::memory::is_plausible_ptr(DMK::Address{data_array_ptr}))
-        {
-            logger.warning(
-                "[prefab-swap] Loader registry sanity failed: "
-                "count={} dataArrayPtr=0x{:X} (table @0x{:X}) - skip enumeration",
-                count,
-                data_array_ptr,
-                table_struct
-            );
-            return 0;
+            constexpr std::string_view tags[] = {
+                "_hel_",      "_ub_",     "_cloak_",   "_hand_",      "_foot_",    "_earring_",
+                "_necklace_", "_ring_",   "_lantern_", "_glasses_",   "_mask_00_", "_bag_0",
+                "_rinkband_", "_phm_01_", "_phw_01_",  "_03_shield_", "_phm_04_",  "_phw_04_",
+                "_phm_06_",   "_phw_06_", "_phm_13_",  "_phw_13_",    "_phm_02_",  "_phw_02_",
+            };
+            return std::ranges::any_of(tags, [name](std::string_view tag) noexcept { return name.contains(tag); });
         }
 
-        // One guarded frame for the whole array, then per-entry reads against process memory.
-        std::vector<std::uintptr_t> entry_ptrs;
-        const std::size_t array_bytes = static_cast<std::size_t>(count) * sizeof(std::uintptr_t);
-        bool bulk_ok = false;
-        if (array_bytes > 0)
+        void collect_equipment(CatalogRows &rows, const std::vector<ItemNameTable::Entry> &items)
         {
-            entry_ptrs.resize(count);
-            bulk_ok = DMK::memory::read_into(
-                          DMK::Address{data_array_ptr},
-                          std::span{reinterpret_cast<std::byte *>(entry_ptrs.data()), array_bytes}
-            )
-                          .has_value();
-        }
-
-        // The merge into s_slot_catalogs is deferred until after the walk, so the catalog mutex is free during it.
-        struct Pending
-        {
-            std::string name;
-            std::uintptr_t wrapper{0};
-        };
-        std::array<std::vector<Pending>, slot_n> pending;
-        for (auto &v : pending)
-            v.reserve(512);
-
-        std::uint32_t scanned = 0;
-        std::uint32_t prefix_match = 0;
-        char nameBuf[EXT_NAME_MAX + 1] = {0};
-
-        for (std::uint32_t i = 0; i < count; ++i)
-        {
-            const std::uintptr_t entry =
-                bulk_ok ? entry_ptrs[i]
-                        : DMK::memory::read<std::uint64_t>(DMK::Address{data_array_ptr + 8ULL * i}).value_or(0);
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{entry}))
-                continue;
-            ++scanned;
-
-            // Read KEY wrapper-ptr at entry+0x08. The KEY wrapper holds the inline prefab name in the standard
-            // partprefabdyeslot format (+0x18 string buffer) - the same format the body-mesh hook substitutes by
-            // pointer equality. The +0x10 VALUE wrapper is a metadata struct (counts/IDs), not a name-bearing wrapper,
-            // so reading +0x18 there gives junk and the prefix gate filters everything out.
-            const auto wrapper = DMK::memory::read<std::uint64_t>(DMK::Address{entry + 0x08}).value_or(0);
-            if (!DMK::memory::is_plausible_ptr(DMK::Address{wrapper}))
-                continue;
-            // Skip the StringInfo vtable sentinel (the registry can hold metadata-only entries that are not
-            // partprefab wrappers).
-            if (wrapper == vtable_sentinel)
-                continue;
-
-            // Read inline name at wrapper+0x18 (max 96 chars per spec but we use EXT_NAME_MAX==256 for the buffer cap).
-            const auto rlen = read_cstr_seh(reinterpret_cast<const void *>(wrapper + 0x18), nameBuf, LOADER_NAME_CAP);
-            if (rlen == SIZE_MAX || rlen == 0)
-                continue;
-
-            // Broad `cd_` gate admits every character-prefab family (player, NPC, all races). The slot-tag substring
-            // loop below (`_ub_`, `_hel_`, `_cloak_`, etc.) is the real classifier: entries that match no slot tag are
-            // silently dropped, so non-armor families (monsters, misc) never enter any per-slot catalog. The "Exact"
-            // picker toggle remains the user-facing per-slot filter.
-            if (!(nameBuf[0] == 'c' && nameBuf[1] == 'd' && nameBuf[2] == '_'))
-                continue;
-            ++prefix_match;
-
-            // Slot classification by bare tag substring. NO break:
-            // names matching multiple slots (e.g. `cd_phm_01_dagger_*` matches both MainHand's `_phm_01_` and
-            // SubWeapon's `_phm_01_dagger_`) intentionally land in every matching catalog. This is what populates the
-            // secondary paired slots (Ring2, OffHand) so their src can seed and the
-            // Prefabs picker checkbox shows.
-            for (std::size_t si = 0; si < slot_n; ++si)
+            for (const auto &item : items)
             {
-                bool matched = false;
-                for (std::size_t pi = 0; pi < slot_tag_max; ++pi)
-                {
-                    const char *pat = slot_tag_patterns[si][pi];
-                    if (!pat)
-                        break;
-                    if (std::strstr(nameBuf, pat) != nullptr)
-                    {
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched)
+                if (item.category == TransmogSlot::Count)
                     continue;
-                Pending p;
-                p.name = std::string(nameBuf, rlen);
-                p.wrapper = wrapper;
-                pending[si].push_back(std::move(p));
+                for (const auto &mesh : variant_meshes_for_item(item.id, MeshFilter::EquipmentCandidates))
+                {
+                    if (!mesh.starts_with("cd_"))
+                        rows[mesh].equipment_slots.set(static_cast<std::size_t>(item.category));
+                }
             }
         }
 
-        // A pending name already present appends its wrapper to the existing PrefabEntry::wrappers, sorted and
-        // deduped. A name absent inserts a fresh PrefabEntry with the registry wrapper as the sole instance.
-        std::array<std::size_t, slot_n> added_count{};
-        std::array<std::size_t, slot_n> merged_count{};
+        [[nodiscard]] std::shared_ptr<CatalogState> build_catalog(bool &waiting_for_items)
         {
-            std::scoped_lock lk(s_catalog_mtx);
-            for (std::size_t si = 0; si < slot_n; ++si)
-            {
-                auto &cat = s_slot_catalogs[si];
-                // Build an index for O(1) name->idx lookup. The catalogs are alphabetically sorted by name at this
-                // point, so a lower_bound also works, but a hash map is simpler and the catalogs are small.
-                std::unordered_map<std::string, std::size_t> idx_by_name;
-                idx_by_name.reserve(cat.size() * 2);
-                for (std::size_t ei = 0; ei < cat.size(); ++ei)
-                    idx_by_name.emplace(cat[ei].name, ei);
+            // StringInfo and the appearance loader own the target wrappers. Source matching uses the
+            // prefab name hash, so it covers other pools without scanning the process for copies.
+            CatalogRows rows;
+            walk_string_info(rows);
 
-                for (auto &p : pending[si])
+            const auto items = ItemNameTable::instance().sorted_entries();
+            waiting_for_items = items->empty();
+            collect_equipment(rows, *items);
+            visit_loader_prefabs(
+                [&](std::string_view name, std::uintptr_t wrapper) -> void
                 {
-                    const auto it = idx_by_name.find(p.name);
-                    if (it != idx_by_name.end())
+                    // Keep the native tag filter independent of the item table. For all other names,
+                    // only a prior equipment reference can create the row that accepts this key.
+                    if (name.starts_with("cd_"))
                     {
-                        // Merge: append + sort + unique.
-                        auto &e = cat[it->second];
-                        e.wrappers.push_back(p.wrapper);
-                        std::sort(e.wrappers.begin(), e.wrappers.end());
-                        e.wrappers.erase(std::unique(e.wrappers.begin(), e.wrappers.end()), e.wrappers.end());
-                        ++merged_count[si];
+                        if (has_loader_tag(name))
+                            rows[std::string{name}].wrappers.push_back(wrapper);
                     }
-                    else
+                    else if (auto it = rows.find(name); it != rows.end())
                     {
-                        // Insert fresh entry.
-                        PrefabEntry e;
-                        e.name = p.name;
-                        e.wrappers = {p.wrapper};
-                        e.hash = 0;
-                        e.is_loaded = true; // wrapper present
-                        idx_by_name.emplace(e.name, cat.size());
-                        cat.push_back(std::move(e));
-                        ++added_count[si];
+                        it->second.wrappers.push_back(wrapper);
                     }
                 }
+            );
 
-                // Re-sort the catalog alphabetically (insertions broke the invariant). Dedup by name as a defensive
-                // measure - idx_by_name guards inserts, so it does not fire, but it is cheap relative to the sort.
-                std::sort(
-                    cat.begin(),
-                    cat.end(),
-                    [](const PrefabEntry &a, const PrefabEntry &b) { return a.name < b.name; }
-                );
-                cat.erase(
-                    std::unique(
-                        cat.begin(),
-                        cat.end(),
-                        [](const PrefabEntry &a, const PrefabEntry &b) { return a.name == b.name; }
-                    ),
-                    cat.end()
-                );
-            }
-        }
-
-        const auto walk_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - walk_start)
-                .count();
-        std::size_t total_added = 0;
-        std::size_t total_merged = 0;
-        for (std::size_t i = 0; i < slot_n; ++i)
-        {
-            total_added += added_count[i];
-            total_merged += merged_count[i];
-        }
-        logger.debug(
-            "[prefab-swap] Loader registry enumeration: walked={} entries, scanned={} body-mesh-prefix={} "
-            "added {} new prefabs, merged {} into existing (helm={} chest={} cloak={} gloves={} boots={}) ({}ms)",
-            count,
-            scanned,
-            prefix_match,
-            total_added,
-            total_merged,
-            added_count[0],
-            added_count[1],
-            added_count[2],
-            added_count[3],
-            added_count[4],
-            walk_ms
-        );
-
-        return total_added;
-    }
-
-    std::size_t populate_slot_catalogs() noexcept
-    {
-        auto &logger = DMK::log();
-        const auto walk_start = std::chrono::steady_clock::now();
-
-        // Build a single shared catalog from one StringInfo walk, then copy it into every slot's local vector.
-        // Per-slot tag filtering is intentionally NOT applied here: accessory slots (Earring/Necklace) carry no useful
-        // filter tag, and body-specific prefixes leave several female-side dropdowns empty (e.g. Damiane's actual ring
-        // carriers are cd_phm_00_ring_*, not cd_phw_*). The full body-mesh family in every slot lets the user pick
-        // anything. The search box already filters by name.
-        constexpr std::size_t slot_n = static_cast<std::size_t>(Transmog::TransmogSlot::Count);
-        std::array<std::vector<PrefabEntry>, slot_n> local;
-
-        // Broad prefix gates the walk to body-mesh entries. The 3-char gate "cd_" admits ALL character-prefab families:
-        //   cd_phm_00_*       player human male
-        //   cd_phw_00_*       player human female
-        //   cd_nhm_*          NPC human male
-        //   cd_nhw_*          NPC human female (incl. cd_nhw_00_no_*)
-        //   cd_t0000_*        gender-shared accessory family (lanterns)
-        //   cd_m0001_*        creature/monster mesh families
-        //   cd_*              any future variant the engine ships
-        // The StringInfo vtable sentinel filter inside walk_string_info drops the bulk of non-body StringInfo entries
-        // before this visitor ever runs.
-        constexpr const char *broad_prefix = "cd_";
-
-        std::vector<PrefabEntry> shared;
-        walk_string_info(
-            broad_prefix,
-            [&](std::uintptr_t /*entry*/, const char *name, std::uintptr_t wrapper, std::uint32_t hash)
+            auto catalog = std::make_shared<CatalogState>();
+            catalog->entries.reserve(rows.size());
+            catalog->by_wrapper.reserve(rows.size());
+            // Map order supplies the binary search order. Merge duplicate StringInfo rows and loader keys
+            // before the first wrapper becomes a swap target.
+            while (!rows.empty())
             {
-                if (!DMK::memory::is_plausible_ptr(DMK::Address{wrapper}))
+                auto node = rows.extract(rows.begin());
+                auto &entry = node.mapped();
+                if (entry.wrappers.empty())
+                    continue;
+                entry.name = std::move(node.key());
+                auto &wrappers = entry.wrappers;
+                std::ranges::sort(wrappers);
+                const auto duplicates = std::ranges::unique(wrappers);
+                wrappers.erase(duplicates.begin(), duplicates.end());
+                for (const auto wrapper : wrappers)
+                    catalog->by_wrapper.try_emplace(wrapper, catalog->entries.size());
+                catalog->entries.push_back(std::move(entry));
+            }
+
+            for (std::size_t i = 0; i < catalog->sources.size(); ++i)
+            {
+                auto &sources = catalog->sources[i];
+                sources.fill(-1);
+                if (waiting_for_items)
+                    continue;
+                for (std::size_t j = 0; j < SLOT_COUNT; ++j)
+                {
+                    sources[j] = carrier_source_seed(
+                        catalog->entries,
+                        static_cast<CarrierChar>(i),
+                        static_cast<TransmogSlot>(j)
+                    );
+                }
+            }
+            return catalog;
+        }
+
+        void publish_catalog(const std::shared_ptr<const CatalogState> &next) noexcept
+        {
+            std::shared_ptr<const CatalogState> previous;
+            {
+                std::scoped_lock lock(s_catalog_mtx);
+                previous = std::exchange(s_catalog, next);
+                if (!previous)
                     return;
-                // Seed with the StringInfo wrapper as the canonical first instance. The boot-time heap walk below
-                // merges parallel-pool wrappers into the same vector. The metadata and is_loaded fields land below,
-                // once the catalog is sorted.
-                PrefabEntry e;
-                e.name = std::string(name);
-                e.wrappers = {wrapper};
-                e.hash = hash;
-                e.is_loaded = true; // wrapper present
-                shared.push_back(std::move(e));
-            }
-        );
-
-        // Sort + dedup once on the shared catalog, then copy to each slot. Sorting before copy means the slot vectors
-        // are already sorted (the per-slot sort/dedup pass below becomes a no-op for them - left in place to handle
-        // any future per-slot additions, e.g. enumerate_loader_registry_into_catalog).
-        std::sort(
-            shared.begin(),
-            shared.end(),
-            [](const PrefabEntry &a, const PrefabEntry &b) { return a.name < b.name; }
-        );
-        shared.erase(
-            std::unique(
-                shared.begin(),
-                shared.end(),
-                [](const PrefabEntry &a, const PrefabEntry &b) { return a.name == b.name; }
-            ),
-            shared.end()
-        );
-        for (std::size_t i = 0; i < slot_n; ++i)
-            local[i] = shared;
-
-        // Sort each slot's entries alphabetically (UX) and dedup by name. StringInfo can carry parallel allocations of
-        // the same name, and the dropdown must show one row per logical prefab.
-        std::array<std::size_t, slot_n> counts{};
-        for (std::size_t i = 0; i < slot_n; ++i)
-        {
-            auto &v = local[i];
-            std::sort(v.begin(), v.end(), [](const PrefabEntry &a, const PrefabEntry &b) { return a.name < b.name; });
-            v.erase(
-                std::unique(
-                    v.begin(),
-                    v.end(),
-                    [](const PrefabEntry &a, const PrefabEntry &b) { return a.name == b.name; }
-                ),
-                v.end()
-            );
-            counts[i] = v.size();
-        }
-
-        {
-            std::scoped_lock lk(s_catalog_mtx);
-            for (std::size_t i = 0; i < slot_n; ++i)
-                s_slot_catalogs[i] = std::move(local[i]);
-            // Reset selections that point past the new catalog size. Without this, a refresh after the catalog shrinks
-            // leaves stale indices that reference freed entries.
-            for (std::size_t i = 0; i < slot_n; ++i)
-            {
-                const auto sz = static_cast<int>(s_slot_catalogs[i].size());
-                if (s_sel_src_idx[i] >= sz)
-                    s_sel_src_idx[i] = -1;
-                if (s_sel_tgt_idx[i] >= sz)
-                    s_sel_tgt_idx[i] = -1;
-            }
-
-            // Auto-seed of source selections runs below, AFTER enumerate_loader_registry_into_catalog(). That call
-            // adds many entries and re-sorts each slot's vector, which invalidates any index seeded here.
-        }
-
-        // Heap-walk merge: cache parallel-pool wrappers per name
-        //
-        // The StringInfo walk above seeded each PrefabEntry with the entry+0x18 wrapper. The engine also sources
-        // wrappers from a parallel partprefabdyeslot pool that StringInfo does NOT index. We walk ONCE here at boot
-        // for ALL cataloged names. The dominant cost is the heap traversal itself, so the single-pass cost for N names
-        // is close to the cost for 1.
-        //
-        // Pass empty tgt_names so only the src side runs. We want all wrappers per name, regardless of src/tgt
-        // classification (the catalog is symmetric - any entry can take either role).
-        const auto hw_start = std::chrono::steady_clock::now();
-        std::vector<std::string> all_names;
-        struct LocRef
-        {
-            std::size_t slot{};
-            std::size_t entry_index{};
-        };
-        std::vector<LocRef> all_locs;
-        {
-            std::scoped_lock lk(s_catalog_mtx);
-            std::size_t reserve = 0;
-            for (std::size_t si = 0; si < slot_n; ++si)
-                reserve += s_slot_catalogs[si].size();
-            all_names.reserve(reserve);
-            all_locs.reserve(reserve);
-            for (std::size_t si = 0; si < slot_n; ++si)
-            {
-                for (std::size_t ei = 0; ei < s_slot_catalogs[si].size(); ++ei)
+                // Sort order changes when a mod adds a name. Rebind all characters while both snapshots live.
+                for (auto &row : s_targets)
                 {
-                    all_names.push_back(s_slot_catalogs[si][ei].name);
-                    all_locs.push_back({si, ei});
-                }
-            }
-        }
-
-        std::vector<std::vector<std::uintptr_t>> out_by_src(all_names.size());
-        std::vector<std::uintptr_t> out_tgt(all_names.size(), 0);
-        std::size_t total_wrappers = 0;
-        if (!all_names.empty())
-        {
-            heap_walk_partprefab_for_names(all_names, /*tgt_names=*/{}, out_by_src, out_tgt);
-
-            std::scoped_lock lk(s_catalog_mtx);
-            for (std::size_t i = 0; i < all_locs.size(); ++i)
-            {
-                const auto si = all_locs[i].slot;
-                const auto ei = all_locs[i].entry_index;
-                if (si >= s_slot_catalogs.size() || ei >= s_slot_catalogs[si].size())
-                    continue;
-                auto &e = s_slot_catalogs[si][ei];
-                for (auto w : out_by_src[i])
-                    e.wrappers.push_back(w);
-                std::sort(e.wrappers.begin(), e.wrappers.end());
-                e.wrappers.erase(std::unique(e.wrappers.begin(), e.wrappers.end()), e.wrappers.end());
-                total_wrappers += e.wrappers.size();
-            }
-        }
-        const auto hw_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - hw_start).count();
-
-        // Loader-registry enumeration
-        //
-        // Pulls in NPC and unloaded body-mesh prefabs from the AppearanceTableLoader's name registry at
-        // loaderRegistrySingleton+0x50. The StringInfo walk above only sees prefabs currently bound into the player
-        // pipeline. This fills in the rest, so the picker can target any body-mesh asset the engine knows about.
-        //
-        // Order matters: runs AFTER the StringInfo walk + heap walk (so existing entries get their parallel-pool
-        // wrappers merged first), and BEFORE metadata enrichment (so newly added entries also get their metadata
-        // cross-reference).
-        enumerate_loader_registry_into_catalog();
-
-        // Cross-slot union pass. enumerate_loader_registry adds NPC entries to a SINGLE slot per name (the one whose
-        // tag pattern matches, e.g. `cd_nhw_no_ub_20027` lands only in Chest). The cross-slot prefab-mode tab in the
-        // picker reads slot 0's catalog and expects a true union, so without this pass all chest-only / cloak-only /
-        // boots-only / gloves-only NPC additions are invisible in any other slot's prefab dropdown. Merge by name
-        // (preserve wrappers/metadata of the first row seen for that name) and copy the resulting union back into every
-        // LT-managed slot.
-        {
-            std::scoped_lock lk(s_catalog_mtx);
-            std::unordered_map<std::string, PrefabEntry> union_by_name;
-            union_by_name.reserve(20000);
-            for (std::size_t si = 0; si < slot_n; ++si)
-            {
-                for (const auto &e : s_slot_catalogs[si])
-                {
-                    auto [it, inserted] = union_by_name.emplace(e.name, e);
-                    if (!inserted)
+                    for (auto &index : row)
                     {
-                        // Same name already present - merge wrapper pointers so the union row carries every pool
-                        // variant (parallel-pool wrappers vary across slot-specific enumerate adds).
-                        auto &dst = it->second.wrappers;
-                        for (auto w : e.wrappers)
-                            dst.push_back(w);
-                        std::sort(dst.begin(), dst.end());
-                        dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+                        if (index >= 0)
+                            index = index_of(next->entries, previous->entries[index].name);
                     }
                 }
             }
-            std::vector<PrefabEntry> union_vec;
-            union_vec.reserve(union_by_name.size());
-            for (auto &kv : union_by_name)
-                union_vec.push_back(std::move(kv.second));
-            std::sort(
-                union_vec.begin(),
-                union_vec.end(),
-                [](const PrefabEntry &a, const PrefabEntry &b) { return a.name < b.name; }
-            );
-            for (std::size_t si = 0; si < slot_n; ++si)
-                s_slot_catalogs[si] = union_vec;
-            // Selection indices were valid against the pre-union catalogs. Re-clamp so any picks survive the re-sort.
-            // An earlier pass must set the selections by name (preset_manager does this). Session-only picks made
-            // before populate_slot_catalogs runs are already clamped to the post-enumerate sort, so the extra re-sort
-            // here can shift their indices. The runtime cost is one bounds clamp, which is acceptable.
-            for (std::size_t i = 0; i < slot_n; ++i)
-            {
-                const auto sz = static_cast<int>(s_slot_catalogs[i].size());
-                if (s_sel_src_idx[i] >= sz)
-                    s_sel_src_idx[i] = -1;
-                if (s_sel_tgt_idx[i] >= sz)
-                    s_sel_tgt_idx[i] = -1;
-            }
         }
 
-        // Publish AFTER the heap-walk merge so apply paths waiting on the catalog see fully-resolved wrapper vectors
-        // (no partial single-wrapper data leaking into the swap map).
-        s_catalog_populated.store(true, std::memory_order_release);
+        enum class CatalogRefresh
+        {
+            WorldReady,
+            ItemsReady,
+        };
 
-        // Seed the per-character default SOURCE selections. Deferred to ensure_default_sources_seeded() because it
-        // needs ItemNameTable (to resolve carrier item_name -> item_id -> variant meshes), which is NOT ready this
-        // early
-        // - it builds on a worker that finishes after this catalog populate. The call here is a best-effort attempt
-        // and is usually a no-op. The activation gate (has_any_selection) and the picker read (selection_src_index)
-        // re-invoke it, so the defaults land the instant the name table is ready.
-        ensure_default_sources_seeded();
+        void refresh_catalog(CatalogRefresh reason) noexcept
+        {
+            const auto start = std::chrono::steady_clock::now();
+            std::shared_ptr<const CatalogState> next;
+            try
+            {
+                std::scoped_lock lock(s_catalog_build_mtx);
+                if (reason == CatalogRefresh::ItemsReady && !s_waiting_for_items)
+                    return;
+                bool waiting_for_items = false;
+                next = build_catalog(waiting_for_items);
+                if (!next->entries.empty())
+                {
+                    publish_catalog(next);
+                    s_waiting_for_items = waiting_for_items;
+                    s_sources_ready.store(!waiting_for_items, std::memory_order_release);
+                }
+                else
+                {
+                    s_waiting_for_items = true;
+                }
+            }
+            catch (const std::exception &error)
+            {
+                (void)DMK::log()
+                    .try_log(DMK::LogLevel::Warning, "[prefab-swap] Catalog refresh failed: {}", error.what());
+                return;
+            }
 
-        const auto walk_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - walk_start)
-                .count();
-        logger.info(
-            "[prefab-swap] Catalog populated: helm={} chest={} cloak={} gloves={} boots={} ({}ms)",
-            counts[0],
-            counts[1],
-            counts[2],
-            counts[3],
-            counts[4],
-            walk_ms
-        );
-        logger.debug(
-            "[prefab-swap] Catalog wrappers cached: {} names, {} total wrappers ({}ms heap walk)",
-            all_names.size(),
-            total_wrappers,
-            hw_ms
-        );
+            auto &logger = DMK::log();
+            if (next->entries.empty())
+            {
+                (void)logger.log_noexcept(DMK::LogLevel::Warning, "[prefab-swap] No usable prefab wrappers");
+                return;
+            }
+            std::size_t extra_count = 0;
+            for (const auto &entry : next->entries)
+            {
+                if (entry.equipment_slots.none())
+                    continue;
+                ++extra_count;
+                (void)logger.try_log(DMK::LogLevel::Trace, "[prefab-swap] added equipment prefab '{}'", entry.name);
+            }
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            (void)logger.try_log(
+                DMK::LogLevel::Info,
+                "[prefab-swap] Catalog populated: {} names per slot, including {} additional equipment prefabs ({}ms)",
+                next->entries.size(),
+                extra_count,
+                std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+            );
+        }
+    } // namespace
 
-        std::size_t total_count = 0;
-        for (auto c : counts)
-            total_count += c;
-        return total_count;
+    void populate_slot_catalogs() noexcept
+    {
+        refresh_catalog(CatalogRefresh::WorldReady);
     }
 
-    /**
-     * @brief Body this character's rig actually is, which honors the Body Type dropdown.
-     *
-     * The dropdown is the user's per-character override (stored by PresetManager, persisted to presets.json) and is
-     * already what the picker's item-eligibility filter obeys. Reusing it here keeps the visual consistent with the
-     * list the item was picked from, and makes a body-swap mod work by telling LT what the body now is instead of
-     * inferring it.
-     *
-     * Empty or "Auto" defers to the character's hardcoded body. Anything unrecognized does the same.
-     */
-    static ItemNameTable::BodyKind effective_body_kind_for_char(Transmog::CarrierChar cc) noexcept
+    void on_item_catalog_ready() noexcept
+    {
+        refresh_catalog(CatalogRefresh::ItemsReady);
+    }
+
+    /// Use the same body override as the item picker. Auto selects the character's default rig.
+    static ItemNameTable::BodyKind effective_body_kind_for_char(CarrierChar cc)
     {
         const auto name = std::string(Transmog::carrier_char_name(cc));
         if (name.empty())
             return ItemNameTable::BodyKind::Generic;
 
-        const auto override_ = PresetManager::instance().body_kind_of(name);
-        if (override_ == "Male")
+        const auto body = PresetManager::instance().body_kind_of(name);
+        if (body == "Male")
             return ItemNameTable::BodyKind::Male;
-        if (override_ == "Female")
+        if (body == "Female")
             return ItemNameTable::BodyKind::Female;
         return ItemNameTable::body_kind_for_character(name);
     }
 
     std::size_t apply_selections_to_swap_map() noexcept
+    try
     {
         auto &logger = DMK::log();
 
-        // Snapshot per-slot plans entirely from the catalog. All wrappers (StringInfo entry+0x18 plus the
-        // parallel-pool variants recovered by the boot heap walk) are pre-cached in PrefabEntry::wrappers, so this hot
-        // path is O(N) over the configured slots, with no I/O and no heap walk.
-        //
-        // Per-character build (apply-windowed model). The swap map's job is install-time substitution: the natpipe
-        // hook redirects src->tgt while the engine reads a wrapper for installation. After that the tgt is materially
-        // installed and subsequent rendering reads it directly. Each apply covers exactly ONE body, so the map is
-        // keyed by character. A rebuild of ONLY the active character's bucket preserves the other characters'
-        // installed substitutions for their next teardown. Without per-char keying, a Damiane apply between two Kliff
-        // applies wipes Kliff's bucket, the second Kliff apply's tear_down cannot unlink Kliff's still-attached tgt
-        // wrappers, and they stay stuck on the body. The natpipe hook dispatches on s_active_char_idx, which resolves
-        // cross-character src collisions (Kliff+Oongka both default to `cd_phm_00_ub_00_0054` for Chest). Each body's
-        // apply then sees only its own bucket and the right tgt fires. The per-char `s_sel_src_idx_per_char` /
-        // `s_sel_tgt_idx_per_char` arrays preserve in-memory picks across editing-character switches. The per-char
-        // swap-map buckets are the runtime materialization of those picks.
-        constexpr std::size_t slot_n = static_cast<std::size_t>(Transmog::TransmogSlot::Count);
+        // Only replace the character under assembly. Other bodies still need their installed wrappers for teardown.
+        constexpr auto slot_n = SLOT_COUNT;
         struct SlotPlan
         {
             /// Primary source name for the log, which is the resolved rig.
@@ -2071,36 +1334,18 @@ namespace Transmog::prefab_wrapper_swap
         };
         std::array<SlotPlan, slot_n> plans;
 
-        // Resolve the apply target character. `s_active_char_idx` is primed by `PresetManager::apply_to_state` whenever
-        // the editing character changes, and tracks the character whose carrier+prefab WILL be installed by the
-        // upcoming apply. Idx 0 means PresetManager did not bind a character yet (boot-time, before the first
-        // apply_to_state). In that case bail out. The next apply_to_state retries with a real idx.
+        // A character can share a carrier with another actor. The map and the selections must have one owner.
         const auto active_idx = s_active_char_idx.load(std::memory_order_acquire);
-        if (active_idx < 1 || active_idx > 3)
-        {
-            // No bound character - skip the rebuild entirely. Other characters' previously-installed buckets must stay
-            // intact so the natpipe-hook can still find their substitutions during a later teardown.
+        if (active_idx == 0 || active_idx > CARRIER_CHAR_COUNT)
             return 0;
-        }
-        // The bucket being written and the SELECTIONS being read MUST come from the same character.
-        //
-        // `s_active_char_idx` picks the bucket. The per-character selection rows it indexes were filled by
-        // PresetManager::apply_to_state from `active_preset()`, which reads the EDITING character. So the invariant
-        // is: active_idx == idx(editing_character). Nothing enforced it, and when it broke the result was silent -
-        // Kliff's bucket filled with Oongka's prefab picks and the natpipe hook installed them faithfully, because by
-        // then they ARE Kliff's registered targets. No body-ownership check can see that: those verify whose BODY is
-        // being dressed, and this is whose PICKS got written.
-        //
-        // The names are logged because `char[N]` alone never says which character N was.
         {
             auto &pm = PresetManager::instance();
             const auto editing_idx = CDCore::character_idx_from_name(pm.editing_character());
             if (editing_idx != 0 && editing_idx != active_idx)
             {
-                logger.warning(
-                    "[prefab-swap] swap-map build REFUSED: bucket char[{}] but the selections were loaded "
-                    "for editing='{}' (char[{}]); controlled='{}' pinned={}. One character's prefab picks "
-                    "would have been registered as another's targets.",
+                (void)logger.try_log(
+                    DMK::LogLevel::Warning,
+                    "[prefab-swap] Refused map for char[{}]: editing='{}' (char[{}]) controlled='{}' pinned={}",
                     active_idx,
                     pm.editing_character(),
                     editing_idx,
@@ -2109,7 +1354,8 @@ namespace Transmog::prefab_wrapper_swap
                 );
                 return 0;
             }
-            logger.debug(
+            (void)logger.try_log(
+                DMK::LogLevel::Debug,
                 "[prefab-swap] swap-map build: bucket char[{}] editing='{}' controlled='{}' pinned={}",
                 active_idx,
                 pm.editing_character(),
@@ -2118,24 +1364,13 @@ namespace Transmog::prefab_wrapper_swap
             );
         }
 
-        // The bucket being written and the mappings being read MUST describe the same character.
-        //
-        // This function writes bucket `active_idx` but sources every target from the ONE global slot_mappings(). Those
-        // are kept in step by PresetManager::apply_to_state, and when they drift the result is silent and severe: the
-        // bucket is filled with another character's targets and the natpipe hook then installs them faithfully,
-        // because as far as every downstream check is concerned these ARE this character's targets. That is why the
-        // body-ownership guards elsewhere cannot catch it - they verify WHOSE BODY, and this is WHOSE TARGETS.
-        //
-        // A refusal costs a rebuild: the bucket keeps its previous contents and the next apply_to_state retries with
-        // a consistent pair. A pass costs the wrong character's armor, which is what a hot reload produces when it
-        // binds one character while the mappings still hold another's slots.
+        // The global item mappings can lag the character switch. Keep the prior map until the preset catches up.
         const auto mappings_owner = Transmog::slot_mappings_owner().load(std::memory_order_acquire);
         if (mappings_owner != 0 && mappings_owner != active_idx)
         {
-            logger.warning(
-                "[prefab-swap] swap-map build REFUSED: building char[{}]'s bucket but slot_mappings() "
-                "belongs to char[{}]. One character's targets would have been installed on another. "
-                "Skipping; the next apply_to_state rebuilds with a consistent pair.",
+            (void)logger.try_log(
+                DMK::LogLevel::Warning,
+                "[prefab-swap] Refused map for char[{}]: slot mappings belong to char[{}]",
                 active_idx,
                 mappings_owner
             );
@@ -2145,107 +1380,67 @@ namespace Transmog::prefab_wrapper_swap
         const auto ci = static_cast<std::size_t>(active_idx - 1);
         const auto cc = static_cast<Transmog::CarrierChar>(ci);
 
+        std::shared_ptr<const CatalogState> catalog;
+        SlotIndices targets;
         {
-            std::scoped_lock lk(s_catalog_mtx);
-            // LT disabled registers nothing at all, explicit picks included.
-            //
-            // flag_enabled gates the socket override, but gating only there leaves the swap map armed, and the
-            // struct-copy substitution keeps rewriting any carrier mesh the engine builds. That is invisible until a
-            // carrier coincides with what is actually worn. Enabled off then restores the real gear everywhere
-            // except that slot, which keeps its transmog. apply_all_transmog cannot cover this: it forces mappings
-            // inactive in a LOCAL copy, so the real slot_mappings still read active here.
-            const bool lt_enabled = Transmog::flag_enabled().load(std::memory_order_relaxed);
+            std::shared_lock lock(s_catalog_mtx);
+            if (!s_catalog || active_idx != s_active_char_idx.load(std::memory_order_acquire))
+                return 0;
+            catalog = s_catalog;
+            targets = s_targets[ci];
+        }
 
+        const auto &cat = catalog->entries;
+        if (Transmog::flag_enabled().load(std::memory_order_relaxed))
+        {
             for (std::size_t i = 0; i < slot_n; ++i)
             {
-                if (!lt_enabled)
-                    continue;
-
-                auto &cat = s_slot_catalogs[i];
-                auto tgt_idx = s_sel_tgt_idx_per_char[ci][i];
+                auto tgt_idx = targets[i];
                 const bool from_pick_row = (tgt_idx >= 0);
 
-                // No explicit prefab pick for this slot? Derive one from the slot's target ITEM.
-                //
-                // This is what drops the carrier's impersonation of the target. A target prefab derived here means
-                // the swap supplies the visual, and the carrier only has to be an item the character can legitimately
-                // equip.
-                //
-                // An explicit pick always wins - the picker is the user stating exactly which prefab they want, and a
-                // derived one must never override it.
+                // Explicit picks take precedence over the item and its body variants.
                 if (tgt_idx < 0)
                 {
-                    // An UNTICKED slot registers nothing.
-                    //
-                    // An untick leaves target_item_id set - it only clears `active` - so a derivation from the id
-                    // alone keeps a swap entry alive for a slot LT no longer dresses. That is invisible while the
-                    // carrier differs from what is worn, and wrong the moment they coincide: with the real gear BEING
-                    // the carrier item, the engine builds exactly the mesh the entry keys on, and the substitution
-                    // put the transmog back on an unticked slot - undyed, since a bare substitution carries no dye.
+                    // An inactive slot retains its item ID for the picker. It must not reinstall that item.
                     const auto &mapping = Transmog::slot_mappings()[i];
                     const auto target_item_id = mapping.active ? mapping.target_item_id : std::uint16_t{0};
                     if (target_item_id != 0)
                     {
-                        // An item can own one mesh PER BODY RIG, so pick the one this character's body wears.
-                        //
-                        // The variants are returned in entry order, and for boss/NPC sets entry[0] is the mesh
-                        // authored on the NPC's own body (`cd_m0001_...`). An unconditional entry[0] renders a boss
-                        // set with the NPC's own rig on a character whose body differs, because the item also owns a
-                        // per-rig mesh such as `cd_phw_m0001_00_samuel_ub_00_0001`.
-                        //
-                        // The rig lives in the mesh name's prefix: `cd_phw_` female, `cd_phm_` male. Which one this
-                        // character wears is the Body Type dropdown's answer - the same per-character override the
-                        // item-eligibility filter uses - so the visual agrees with the list the user picked from.
-                        // An explicit override wins; "Auto" falls back to the character's hardcoded body.
-                        //
-                        // Fall back to first-catalog-resident when nothing matches the rig, which is the common case:
-                        // most items ship a single mesh, and a wrong-rig visual still beats no visual at all (the
-                        // carrier's own mesh shows instead).
+                        // An NPC item can list its own rig before the mesh for the selected body.
                         const auto body_kind = effective_body_kind_for_char(cc);
                         const std::string_view rig_prefix = (body_kind == ItemNameTable::BodyKind::Female)
                                                                 ? std::string_view{"cd_phw_"}
                                                                 : std::string_view{"cd_phm_"};
 
-                        const auto variants = Transmog::variant_meshes_for_item(target_item_id);
-                        for (int pass = 0; pass < 2 && tgt_idx < 0; ++pass)
+                        const auto variants = variant_meshes_for_item(target_item_id, MeshFilter::EquipmentCandidates);
+                        // Preserve descriptor order within each priority. A custom mesh only fills a gap.
+                        int fallback = -1;
+                        for (const auto &mesh : variants)
                         {
-                            const bool rig_pass = (pass == 0);
-                            for (const auto &mesh : variants)
+                            const int candidate = index_of(cat, mesh);
+                            if (candidate < 0)
+                                continue;
+                            if (mesh.starts_with(rig_prefix))
                             {
-                                if (mesh.empty())
-                                    continue;
-                                if (rig_pass && !mesh.starts_with(rig_prefix))
-                                    continue;
-                                for (std::size_t k = 0; k < cat.size(); ++k)
-                                {
-                                    if (cat[k].name == mesh)
-                                    {
-                                        tgt_idx = static_cast<int>(k);
-                                        break;
-                                    }
-                                }
-                                if (tgt_idx >= 0)
-                                {
-                                    logger.debug(
-                                        "[prefab-swap]   char[{}] slot[{}] target derived from item {:#06x} "
-                                        "-> \"{}\" ({})",
-                                        ci,
-                                        i,
-                                        target_item_id,
-                                        mesh,
-                                        rig_pass ? "rig-matched" : "no rig variant - first resident"
-                                    );
-                                    break;
-                                }
+                                tgt_idx = candidate;
+                                break;
+                            }
+                            if (mesh.starts_with("cd_"))
+                            {
+                                if (tgt_idx < 0)
+                                    tgt_idx = candidate;
+                            }
+                            else if (fallback < 0)
+                            {
+                                fallback = candidate;
                             }
                         }
-                        // A slot that wants a target but resolves none installs nothing, and the carrier - equipped
-                        // as itself - is what stays on screen. Silence here reads exactly like "slot not requested",
-                        // so say which meshes were tried and how big the slot catalog is.
+                        if (tgt_idx < 0)
+                            tgt_idx = fallback;
                         if (tgt_idx < 0)
                         {
                             std::string tried;
-                            for (const auto &mesh : Transmog::variant_meshes_for_item(target_item_id))
+                            for (const auto &mesh : variants)
                             {
                                 if (mesh.empty())
                                     continue;
@@ -2253,10 +1448,11 @@ namespace Transmog::prefab_wrapper_swap
                                     tried += ", ";
                                 tried += mesh;
                             }
-                            logger.warning(
+                            (void)logger.try_log(
+                                DMK::LogLevel::Warning,
                                 "[prefab-swap]   char[{}] slot[{}] target NOT derived from item {:#06x} - "
-                                "variant meshes [{}] absent from this slot's catalog ({} entries); the "
-                                "carrier's own visual will show",
+                                "variant meshes [{}] absent from catalog ({} names). The "
+                                "carrier stays visible",
                                 ci,
                                 i,
                                 target_item_id,
@@ -2270,55 +1466,14 @@ namespace Transmog::prefab_wrapper_swap
                 if (tgt_idx < 0 || tgt_idx >= static_cast<int>(cat.size()))
                     continue;
 
-                // src resolution priority:
-                //   1. Active character's runtime carrier source mesh (carrier_source_seed derives it from the
-                //      carrier item_id's variant list) matched by name in the slot's catalog - the authoritative
-                //      source identity for the currently-installing character.
-                //   2. Per-char s_sel_src_idx_per_char fallback when the carrier lookup misses (no carrier
-                //      source, or the
-                //      derived mesh is not present in the slot's catalog).
-                //   3. cat0 cross-slot adoption when the slot's own catalog never received the carrier prefab (paired
-                //      slots whose tag patterns missed at boot, or prefabs absent from the loader registry).
-                std::size_t resolved_src_idx = SIZE_MAX;
-                const std::string expected_src_str = carrier_source_seed(cc, static_cast<Transmog::TransmogSlot>(i));
-                const char *expected_src = expected_src_str.empty() ? nullptr : expected_src_str.c_str();
-                if (expected_src && expected_src[0] != '\0')
-                {
-                    for (std::size_t k = 0; k < cat.size(); ++k)
-                    {
-                        if (cat[k].name == expected_src)
-                        {
-                            resolved_src_idx = k;
-                            break;
-                        }
-                    }
-                    if (resolved_src_idx == SIZE_MAX && !s_slot_catalogs.empty())
-                    {
-                        const auto &cat0 = s_slot_catalogs[0];
-                        for (std::size_t k = 0; k < cat0.size(); ++k)
-                        {
-                            if (cat0[k].name == expected_src)
-                            {
-                                cat.push_back(cat0[k]);
-                                resolved_src_idx = cat.size() - 1;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (resolved_src_idx == SIZE_MAX)
-                {
-                    const auto src_idx = s_sel_src_idx_per_char[ci][i];
-                    if (src_idx >= 0 && src_idx < static_cast<int>(cat.size()))
-                        resolved_src_idx = static_cast<std::size_t>(src_idx);
-                }
-                if (resolved_src_idx == SIZE_MAX)
+                const auto source_index = catalog->sources[ci][i];
+                if (source_index < 0 || static_cast<std::size_t>(source_index) >= cat.size())
                     continue;
+                const auto resolved_src_idx = static_cast<std::size_t>(source_index);
 
                 plans[i].src_name = cat[resolved_src_idx].name;
                 plans[i].tgt_name = cat[tgt_idx].name;
-                if (!cat[tgt_idx].wrappers.empty())
-                    plans[i].tgt_wrapper = cat[tgt_idx].wrappers.front();
+                plans[i].tgt_wrapper = cat[tgt_idx].wrappers.front();
 
                 // Resolve the target's opposite side, for slots whose prefabs are socket-suffixed. Only the TARGET
                 // needs looking up - the counterpart SOURCE costs nothing, since the map is keyed by name hash and
@@ -2328,32 +1483,14 @@ namespace Transmog::prefab_wrapper_swap
                     plans[i].side_tgt_name = with_side_suffix(plans[i].tgt_name, (tgt_side == "_l") ? "_r" : "_l");
                     if (!plans[i].side_tgt_name.empty())
                     {
-                        // Counterpart prefabs can be filed under a different slot's catalog, so search all of them.
-                        for (const auto &c2 : s_slot_catalogs)
-                        {
-                            for (const auto &ce : c2)
-                                if (ce.name == plans[i].side_tgt_name && !ce.wrappers.empty())
-                                {
-                                    plans[i].side_tgt_wrapper = ce.wrappers.front();
-                                    break;
-                                }
-                            if (plans[i].side_tgt_wrapper != 0)
-                                break;
-                        }
+                        const int opposite = index_of(cat, plans[i].side_tgt_name);
+                        if (opposite >= 0)
+                            plans[i].side_tgt_wrapper = cat[opposite].wrappers.front();
                     }
                 }
 
-                // Register EVERY body-rig sibling of the resolved source, not just the rig matching the character's
-                // name-derived body. The carrier item shares one mesh across rigs (e.g. Kliff_Mask ->
-                // cd_phm_00_/cd_phw_01_/cd_pom_01_mask_00_0271_a). Which rig the engine emits depends on the
-                // wearer's REAL body, which a body-swap mod can change out from under the name->body assumption in
-                // carrier_defaults. The slot catalog tag (e.g. "_mask_00_") already holds every rig variant, so we
-                // union the wrappers of all entries whose rig-stripped stem matches - the natpipe hook then catches
-                // whichever rig is emitted. Excludes the chosen target wrapper so we never redirect it onto itself.
-                // Falls back to the single resolved entry when the name has no rig-stem shape (e.g. lanterns) or has no
-                // siblings resident.
-                const std::string src_stem = rig_stripped_stem(cat[resolved_src_idx].name);
-                std::size_t siblingCount = 0;
+                // A body override can select a different rig for the same carrier. Props have no rig stem.
+                const auto src_stem = rig_stripped_stem(cat[resolved_src_idx].name);
                 for (std::size_t k = 0; k < cat.size(); ++k)
                 {
                     const bool is_sibling = src_stem.empty()
@@ -2362,8 +1499,8 @@ namespace Transmog::prefab_wrapper_swap
                     if (!is_sibling)
                         continue;
                     plans[i].src_names.push_back(cat[k].name);
-                    ++siblingCount;
-                    logger.trace(
+                    (void)logger.try_log(
+                        DMK::LogLevel::Trace,
                         "[prefab-swap]   char[{}] slot[{}] src-sibling \"{}\"{}",
                         ci,
                         i,
@@ -2371,142 +1508,124 @@ namespace Transmog::prefab_wrapper_swap
                         (k == resolved_src_idx) ? " (primary rig)" : ""
                     );
                 }
-                logger.trace(
+                (void)logger.try_log(
+                    DMK::LogLevel::Trace,
                     "[prefab-swap]   char[{}] slot[{}] src-register primary=\"{}\" stem=\"{}\" "
                     "rigSiblings={} tgt=\"{}\" (0x{:X}) via={}",
                     ci,
                     i,
                     cat[resolved_src_idx].name,
                     src_stem,
-                    siblingCount,
+                    plans[i].src_names.size(),
                     cat[tgt_idx].name,
                     plans[i].tgt_wrapper,
                     from_pick_row ? "pick-row" : "item-derived"
                 );
-
-                // An item emits exactly ONE mesh - measured across every slot, carrier and target alike. So a
-                // backpack's strap and holder (cd_phm_00_bag_belt_*, cd_phm_00_bag_*_z) belong to NEITHER item. The
-                // engine attaches them whenever a bag is worn. They are live parts, not orphans, which is why no
-                // removal path affects them. Redirecting one needs whatever selects the holder for an equipped bag,
-                // and that is not reachable from the item descriptor.
             }
         }
 
-        // Sources need no wrapper discovery at all: the map is keyed by name hash, and every instance of a name
-        // carries that hash. Instance discovery instead costs a heap walk over the whole address space on every
-        // apply - both the dominant cost of an apply and incomplete, because the catalog holds canonical instances
-        // while the engine passes pool instances, so a correctly-named binding sits in the map and never matches.
-
-        // Build s_swap_map_per_char[ci] atomically under s_map_mtx. The bucket covers exactly the active character's
-        // body for this apply. The natpipe hook reads from it during install-time wrapper traversal and dispatches via
-        // s_active_char_idx, so other characters' buckets stay live for their own pending teardowns.
-        // s_target_wrappers_per_char[ci] is this character's cleanup ledger. deactivate_for_clear drains the
-        // substitution ledger, then merges all three buckets into one target set and validates every drained record
-        // against it.
+        // Build the entire replacement before the commit. A failed allocation must leave both the
+        // substitution map and its cleanup ledger intact. Hooks only observe the old or the new pair.
+        std::unordered_map<std::uint32_t, SwapEntry> swaps;
+        std::unordered_set<std::uintptr_t> wrappers;
+        std::array<std::uintptr_t, SLOT_COUNT> primary{};
+        std::array<std::uintptr_t, SLOT_COUNT> opposite{};
         std::size_t resolved = 0;
+        for (std::size_t i = 0; i < slot_n; ++i)
         {
-            std::scoped_lock lk(s_map_mtx);
-            s_swap_map_per_char[ci].clear();
-            s_target_wrappers_per_char[ci].clear();
-            for (auto &w : s_slot_target_wrapper_per_char[ci])
-                w = 0;
-            for (auto &w : s_slot_side_target_wrapper_per_char[ci])
-                w = 0;
-            for (std::size_t i = 0; i < slot_n; ++i)
+            const auto &plan = plans[i];
+            if (plan.tgt_wrapper == 0)
+                continue;
+            // All instances of one carrier share the hash, even across wrapper pools.
+            const auto tgt_hash = prefab_name_hash(plan.tgt_name);
+            for (const auto &source_name : plan.src_names)
             {
-                auto &p = plans[i];
-                if (p.src_name.empty() || p.tgt_name.empty())
-                    continue;
-                if (p.src_names.empty() || p.tgt_wrapper == 0)
+                const auto h = prefab_name_hash(source_name);
+                if (h == tgt_hash)
+                    continue; // never redirect the target onto itself
+                swaps.insert_or_assign(h, SwapEntry{.tgt_wrapper = plan.tgt_wrapper, .src_name = source_name});
+            }
+            wrappers.insert(plan.tgt_wrapper);
+            primary[i] = plan.tgt_wrapper;
+            opposite[i] = plan.side_tgt_wrapper;
+            ++resolved;
+            (void)logger.try_log(
+                DMK::LogLevel::Debug,
+                "[prefab-swap]   char[{}] slot[{}] RESOLVED \"{}\" ({} src name(s)) -> \"{}\" (0x{:X})",
+                ci,
+                i,
+                plan.src_name,
+                plan.src_names.size(),
+                plan.tgt_name,
+                plan.tgt_wrapper
+            );
+
+            // Opposite socket. Every source name that carries a side suffix also registers its counterpart,
+            // pointed at the target's counterpart mesh. This is what a paired slot was missing: the descriptor
+            // names one side, the engine may install the other, and only the named side was ever bound.
+            if (plan.side_tgt_wrapper != 0)
+            {
+                std::size_t side_bound = 0;
+                for (const auto &source_name : plan.src_names)
                 {
-                    logger.warning(
-                        "[prefab-swap]   char[{}] slot[{}] UNRESOLVED \"{}\" -> \"{}\" (srcNames={} tgtWrapper=0x{:X})",
-                        ci,
-                        i,
-                        p.src_name,
-                        p.tgt_name,
-                        p.src_names.size(),
-                        p.tgt_wrapper
-                    );
-                    continue;
-                }
-                // Keyed by NAME HASH: every rig sibling registers itself, and no wrapper instance has to be found
-                // for any of them. The target still needs a real pointer, because the substitution writes one.
-                const auto tgt_hash = prefab_name_hash(p.tgt_name);
-                for (const auto &sn : p.src_names)
-                {
-                    if (sn.empty())
+                    const auto ss = side_suffix_of(source_name);
+                    if (ss.empty())
                         continue;
-                    const auto h = prefab_name_hash(sn);
-                    if (h == tgt_hash)
+                    auto counterpart = with_side_suffix(source_name, (ss == "_l") ? "_r" : "_l");
+                    if (counterpart.empty())
+                        continue;
+                    const auto h = prefab_name_hash(counterpart);
+                    if (h == prefab_name_hash(plan.side_tgt_name))
                         continue; // never redirect the target onto itself
-                    s_swap_map_per_char[ci].insert_or_assign(h, SwapEntry{p.tgt_wrapper, sn});
+                    swaps.insert_or_assign(h, SwapEntry{.tgt_wrapper = plan.side_tgt_wrapper, .src_name = counterpart});
+                    ++side_bound;
                 }
-                s_target_wrappers_per_char[ci].insert(p.tgt_wrapper);
-                if (i < Transmog::SLOT_COUNT)
-                {
-                    s_slot_target_wrapper_per_char[ci][i] = p.tgt_wrapper;
-                    s_slot_side_target_wrapper_per_char[ci][i] = p.side_tgt_wrapper;
-                }
-                ++resolved;
-                logger.debug(
-                    "[prefab-swap]   char[{}] slot[{}] RESOLVED \"{}\" ({} src name(s)) -> \"{}\" (0x{:X})",
+                wrappers.insert(plan.side_tgt_wrapper);
+                (void)logger.try_log(
+                    DMK::LogLevel::Debug,
+                    "[prefab-swap]   char[{}] slot[{}] side-bound -> \"{}\" (0x{:X}, {} counterpart name(s))",
                     ci,
                     i,
-                    p.src_name,
-                    p.src_names.size(),
-                    p.tgt_name,
-                    p.tgt_wrapper
+                    plan.side_tgt_name,
+                    plan.side_tgt_wrapper,
+                    side_bound
                 );
-
-                // Opposite socket. Every source name that carries a side suffix also registers its counterpart,
-                // pointed at the target's counterpart mesh. This is what a paired slot was missing: the descriptor
-                // names one side, the engine may install the other, and only the named side was ever bound.
-                if (p.side_tgt_wrapper != 0)
-                {
-                    std::size_t side_bound = 0;
-                    for (const auto &sn : p.src_names)
-                    {
-                        const auto ss = side_suffix_of(sn);
-                        if (ss.empty())
-                            continue;
-                        auto counterpart = with_side_suffix(sn, (ss == "_l") ? "_r" : "_l");
-                        if (counterpart.empty())
-                            continue;
-                        const auto h = prefab_name_hash(counterpart);
-                        if (h == prefab_name_hash(p.side_tgt_name))
-                            continue; // never redirect the target onto itself
-                        s_swap_map_per_char[ci].insert_or_assign(h, SwapEntry{p.side_tgt_wrapper, counterpart});
-                        ++side_bound;
-                    }
-                    s_target_wrappers_per_char[ci].insert(p.side_tgt_wrapper);
-                    logger.debug(
-                        "[prefab-swap]   char[{}] slot[{}] side-bound -> \"{}\" (0x{:X}, {} counterpart name(s))",
-                        ci,
-                        i,
-                        p.side_tgt_name,
-                        p.side_tgt_wrapper,
-                        side_bound
-                    );
-                }
-                else if (!p.side_tgt_name.empty())
-                {
-                    // Not every item ships both sides. When the counterpart mesh does not exist there is nothing to
-                    // render on that socket, and the carrier's own mesh stays - say so rather than failing silently.
-                    logger.warning(
-                        "[prefab-swap]   char[{}] slot[{}] side UNBOUND: no wrapper for \"{}\" - that "
-                        "socket keeps the carrier's mesh",
-                        ci,
-                        i,
-                        p.side_tgt_name
-                    );
-                }
+            }
+            else if (!plan.side_tgt_name.empty())
+            {
+                // Not every item ships both sides. When the counterpart mesh does not exist there is nothing to
+                // render on that socket, and the carrier's own mesh stays - say so rather than failing silently.
+                (void)logger.try_log(
+                    DMK::LogLevel::Warning,
+                    "[prefab-swap]   char[{}] slot[{}] side unbound: no wrapper for \"{}\" - that "
+                    "socket keeps the carrier's mesh",
+                    ci,
+                    i,
+                    plan.side_tgt_name
+                );
             }
         }
-        if (resolved > 0)
-            s_maps_retained.store(true, std::memory_order_release); // enable natpipe cleanup even after s_active drops
-
+        {
+            // A worker can publish another catalog or restore a preset while the plan resolves.
+            // A stale plan must never replace the newer generation's wrapper addresses.
+            std::scoped_lock map_lock(s_map_mtx);
+            std::shared_lock catalog_lock(s_catalog_mtx);
+            if (active_idx != s_active_char_idx.load(std::memory_order_acquire) || catalog != s_catalog ||
+                targets != s_targets[ci] || mappings_owner != slot_mappings_owner().load(std::memory_order_acquire))
+                return 0;
+            s_swap_map_per_char[ci].swap(swaps);
+            s_target_wrappers_per_char[ci].swap(wrappers);
+            std::ranges::copy(primary, s_slot_target_wrapper_per_char[ci]);
+            std::ranges::copy(opposite, s_slot_side_target_wrapper_per_char[ci]);
+            if (resolved > 0)
+                s_maps_retained.store(true, std::memory_order_release);
+        }
         return resolved;
+    }
+    catch (const std::exception &error)
+    {
+        (void)DMK::log().try_log(DMK::LogLevel::Warning, "[prefab-swap] Cannot build swaps: {}", error.what());
+        return 0;
     }
 
     // Arm the swap for a single-slot install. The header explains why this cannot route through
@@ -2655,16 +1774,6 @@ namespace Transmog::prefab_wrapper_swap
      */
     static constexpr std::uint32_t SWEEP_ENUMERATION_CAP = 64;
 
-    // Wrappers LT installed on a PREVIOUS apply, still without a decision. Guarded by s_map_mtx.
-    //
-    // They cannot be swept at deactivate time: an apply only re-installs the slots that changed
-    // (`slot_needs_work`), so a sweep of the whole target set there detaches the untouched slots too and nothing puts
-    // them back. A change to one real slot then wipes every other slot's visual.
-    //
-    // Instead the old set parks here, the install runs, and the sweep afterwards takes only what the new set does NOT
-    // contain - so an unchanged slot's wrapper appears in both and survives.
-    static std::unordered_set<std::uintptr_t> s_pending_stale_per_char[3];
-
     static void log_claim_shape(std::int64_t node, std::uint32_t char_idx) noexcept
     {
         if (char_idx < 1 || char_idx > 3 ||
@@ -2700,9 +1809,20 @@ namespace Transmog::prefab_wrapper_swap
         );
     }
 
-    // Defined further down with the natpipe diagnostics. Forward-declared so the claim hooks above can name the
-    // wrappers they see.
-    static std::string wrapper_name_for_log(std::uintptr_t wrapper) noexcept;
+    namespace
+    {
+        /// The reverse index shares the lifetime of the wrappers it names.
+        [[nodiscard]] std::shared_ptr<const PrefabEntry> prefab_for_wrapper(std::uintptr_t wrapper) noexcept
+        {
+            std::shared_lock lock(s_catalog_mtx);
+            if (!s_catalog)
+                return {};
+            const auto it = s_catalog->by_wrapper.find(wrapper);
+            if (it == s_catalog->by_wrapper.end())
+                return {};
+            return {s_catalog, &s_catalog->entries[it->second]};
+        }
+    } // namespace
 
     // Appearance "remove claims of prefab" observation
     //
@@ -2733,8 +1853,8 @@ namespace Transmog::prefab_wrapper_swap
             DMK::memory::read<std::uint64_t>(DMK::Address{static_cast<std::uintptr_t>(a2)}).value_or(0);
         if (!DMK::memory::is_plausible_ptr(DMK::Address{wrapper}))
             return {};
-        auto nm = wrapper_name_for_log(static_cast<std::uintptr_t>(wrapper));
-        return nm.empty() ? std::format("0x{:X}", wrapper) : nm;
+        const auto prefab = prefab_for_wrapper(wrapper);
+        return prefab ? prefab->name : std::format("0x{:X}", wrapper);
     }
 
     // Synthesized NaturalPipeline detach
@@ -3277,18 +2397,13 @@ namespace Transmog::prefab_wrapper_swap
     // Silence is therefore ambiguous between "the traversal never ran", "it ran with an empty list", and "it ran with
     // wrappers we never registered". Those need different fixes, so report the list CONTENTS once per distinct shape.
     static std::mutex s_unlink_mtx;
-    static std::unordered_map<std::uintptr_t, std::string> s_unlink_names;
     static std::unordered_set<std::string> s_unlink_reported;
-    static bool s_unlink_names_built = false;
 
     /**
      * @brief Read a wrapper's inline prefab name straight out of the object.
      *
-     * Layout (verified live): `+0x00` string pointer, `+0x08` u32 length, `+0x0C` hash, `+0x10` refcount.
-     *
-     * This works for ANY instance. The catalog-index lookup (`wrapper_name_for_log`) knows only the instances
-     * present at boot, and the attached-record vector routinely holds others, so a name match against the index
-     * fails silently and a hide detach removes nothing.
+     * @details The attached record can hold an instance from a different pool than the catalog wrapper.
+     *          The string pointer at +0x00 and length at +0x08 identify both by name.
      */
     static std::string wrapper_inline_name(std::uintptr_t wrapper) noexcept
     {
@@ -3306,22 +2421,6 @@ namespace Transmog::prefab_wrapper_swap
                  .has_value())
             return {};
         return std::string(buf, len);
-    }
-
-    static std::string wrapper_name_for_log(std::uintptr_t wrapper) noexcept
-    {
-        std::scoped_lock lk(s_unlink_mtx);
-        if (!s_unlink_names_built)
-        {
-            std::scoped_lock ck(s_catalog_mtx);
-            for (const auto &e : s_slot_catalogs[0])
-                for (const auto w : e.wrappers)
-                    if (DMK::memory::is_plausible_ptr(DMK::Address{w}))
-                        s_unlink_names.emplace(w, e.name);
-            s_unlink_names_built = true;
-        }
-        const auto it = s_unlink_names.find(wrapper);
-        return (it == s_unlink_names.end()) ? std::string{} : it->second;
     }
 
     static std::int64_t __fastcall
@@ -3372,8 +2471,13 @@ namespace Transmog::prefab_wrapper_swap
                 const auto w =
                     DMK::memory::read<std::uint64_t>(DMK::Address{reinterpret_cast<std::uintptr_t>(&list_data[i * 2])})
                         .value_or(0);
-                auto nm = wrapper_name_for_log(static_cast<std::uintptr_t>(w));
-                desc += (desc.empty() ? "" : ", ") + (nm.empty() ? std::format("0x{:X}", w) : nm);
+                const auto prefab = prefab_for_wrapper(w);
+                if (!desc.empty())
+                    desc += ", ";
+                if (prefab)
+                    desc += prefab->name;
+                else
+                    desc += std::format("0x{:X}", w);
             }
             bool fresh = false;
             {
@@ -3779,10 +2883,7 @@ namespace Transmog::prefab_wrapper_swap
             }
         }
 
-        // Boot-time auto-scan. Start a worker that waits for the world, then walks StringInfo to populate the
-        // per-slot catalog. That also triggers the heap-walk merge for parallel-pool wrappers, and it attempts the
-        // per-character source seed derived from each carrier's runtime meshes. The catalog is the single source of
-        // truth for the picker UI and for the apply-time swap-map rebuild.
+        // Wait off the loader thread. The item table and the world can become available in either order.
         try
         {
             s_boot_scan_worker.emplace(
@@ -3804,10 +2905,8 @@ namespace Transmog::prefab_wrapper_swap
                     log.info("[prefab-swap] boot-scan: world ready, populating per-slot catalog...");
                     populate_slot_catalogs();
 
-                    // Re-sync the active preset's body-mesh selections now that the catalog is populated. Presets
-                    // loaded before the heap walk finished have unresolved prefab_name values, and this retroactive
-                    // apply lands them. Then trigger the apply pipeline so the swap activates. This mirrors the
-                    // load-time auto-apply path the item-name table uses when its deferred catalog scan completes.
+                    // Presets can load before the registry names are available. Resolve those picks against
+                    // the published catalog before scheduling the apply.
                     if (stop.stop_requested())
                     {
                         return;
@@ -3962,14 +3061,12 @@ namespace Transmog::prefab_wrapper_swap
             std::scoped_lock lk(s_subst_log_mtx);
             s_subst_log.clear();
         }
+        s_sources_ready.store(false, std::memory_order_release);
         {
-            std::scoped_lock lk(s_catalog_mtx);
-            for (auto &v : s_slot_catalogs)
-                v.clear();
-            s_sel_src_idx.fill(-1);
-            s_sel_tgt_idx.fill(-1);
+            std::scoped_lock lock(s_catalog_mtx);
+            s_catalog.reset();
+            s_targets.fill(EMPTY_SELECTION);
         }
-        s_catalog_populated.store(false, std::memory_order_release);
         std::scoped_lock lk(s_map_mtx);
         for (auto &m : s_swap_map_per_char)
             m.clear();
@@ -4008,9 +3105,7 @@ namespace Transmog::prefab_wrapper_swap
         s_census_armed.store(true, std::memory_order_relaxed);
         // Which character this window is for. set_active_char_idx runs ahead of the apply, so this is already bound.
         s_census_bucket.store(s_active_char_idx.load(std::memory_order_acquire), std::memory_order_relaxed);
-        // Apply-only activation lifecycle. Mirrors the carrier hybrid pattern: picker mutations only update
-        // s_sel_src_idx/s_sel_tgt_idx (pending state). The actual swap-map rebuild and activation happen here, at the
-        // start of each apply pass. If the user cleared all selections, this deactivates cleanly.
+        // Picker edits take effect when an apply starts.
         // Park direct fakes BEFORE anything else, and unconditionally.
         //
         // deactivate_for_clear is the other parking site, but it bails on `!s_active` - and a direct fake needs no
@@ -4035,13 +3130,7 @@ namespace Transmog::prefab_wrapper_swap
         if (s_orig.load(std::memory_order_acquire) == nullptr)
             return; // hook not installed - nothing to do
 
-        // Decide between "this apply has fakes to install" and "this is a cleanup-only pass" based on `itemIds`, NOT on
-        // has_any_selection().
-        //
-        // Why: has_any_selection() reads the picker's s_sel_src_idx/s_sel_tgt_idx state, which only tracks the most
-        // recent dropdown choice. It is decoupled from the user's Enabled toggle and from the per-slot mapping.active
-        // flags. A cleanup-only pass (Enabled off, or every slot unticked - both arrive here with itemIds = {0, 0, 0,
-        // 0, 0}) therefore still reports a selection and re-arms the swap map.
+        // Disabled slots retain their picks. Only the current apply IDs decide whether this pass installs a fake.
         //
         // A re-arm during cleanup is the failure mode that leaks the original fake mesh on toggle-off. The engine's
         // tear_down_by_item_id calls fire the natural-pipeline unlink with the *real* wrapper of the just-unequipped
@@ -4084,8 +3173,7 @@ namespace Transmog::prefab_wrapper_swap
         {
             // Cleanup-only pass. Force the swap map off so the following tear_down calls run with the natpipe hook in
             // passthrough. Engine teardown then operates on the real wrappers in parent+88 directly, with no spurious
-            // src -> tgt substitution. The swap map and the target-wrapper set are preserved, so a later real apply
-            // can re-arm without another heap walk.
+            // src -> tgt substitution. Keep the swap map and target wrappers for the next apply.
             if (s_active.load(std::memory_order_acquire))
                 deactivate_for_clear();
         }
@@ -4097,42 +3185,27 @@ namespace Transmog::prefab_wrapper_swap
         s_last_apply_valid = true;
     }
 
-    /**
-     * @brief Resolve an item id to every catalog wrapper instance that backs its meshes.
-     *
-     * It searches ALL slot catalogs, not one: catalogs are per-slot, and an item's meshes are filed under the slot
-     * they natively belong to, which the item id alone cannot name here.
-     */
-    static void collect_wrappers_for_item(std::uint16_t item_id, std::unordered_set<std::uintptr_t> &out) noexcept
+    /// Collect every known instance so cleanup can match a different wrapper pool.
+    static void collect_wrappers_for_item(std::uint16_t item_id, std::unordered_set<std::uintptr_t> &out)
     {
-        const auto meshes = Transmog::variant_meshes_for_item(item_id);
+        const auto meshes = variant_meshes_for_item(item_id, MeshFilter::EquipmentCandidates);
         if (meshes.empty())
             return;
-        std::scoped_lock ck(s_catalog_mtx);
+        const auto catalog = catalog_snapshot();
+        if (!catalog)
+            return;
         for (const auto &mesh : meshes)
         {
-            if (mesh.empty())
+            const int index = index_of(*catalog, mesh);
+            if (index < 0)
                 continue;
-            for (const auto &cat : s_slot_catalogs)
-            {
-                bool found = false;
-                for (const auto &ce : cat)
-                {
-                    if (ce.name != mesh)
-                        continue;
-                    for (const auto w : ce.wrappers)
-                        if (DMK::memory::is_plausible_ptr(DMK::Address{w}))
-                            out.insert(w);
-                    found = true;
-                    break;
-                }
-                if (found)
-                    break;
-            }
+            const auto &wrappers = (*catalog)[index].wrappers;
+            out.insert(wrappers.begin(), wrappers.end());
         }
     }
 
     void register_direct_fake(std::uint16_t item_id) noexcept
+    try
     {
         if (item_id == 0)
             return;
@@ -4158,6 +3231,11 @@ namespace Transmog::prefab_wrapper_swap
             wrappers.size(),
             active_idx
         );
+    }
+    catch (const std::exception &error)
+    {
+        (void)DMK::log()
+            .try_log(DMK::LogLevel::Warning, "[prefab-swap] Direct wrapper lookup failed: {}", error.what());
     }
 
     /**
@@ -4310,20 +3388,8 @@ namespace Transmog::prefab_wrapper_swap
 
     /**
      * @brief Rebuild the target table from the preset when its stamp no longer matches the world and character.
-     *
-     * Runs on whichever thread reads the table, which includes the engine's part-build thread - so it is a plain
-     * comparison in the common case and only does work once per world generation per character.
-     *
-     * The rebuild discards uncommitted picks and re-derives everything from the active preset, which is the correct
-     * meaning of entering a new world: the preset on disk is the truth, and edits that were never committed to it
-     * must not dress the new body. Mid-session edits are unaffected because the stamp still matches.
-     *
-     * FIXME: move the rebuild to the load-detect worker, the same way it owns the body-ownership table, and let
-     * this path read a published result.
-     *
-     * The rebuild runs on whichever thread asked, and the per-socket descriptor detour asks from an engine thread.
-     * The resync, the preset re-mirror and the swap-map rebuild therefore land on the frame's critical path. Nothing
-     * bounds that cost, and nothing stops a future caller from reaching it more often.
+     * @details A reader can run on the engine's part-build thread. The common path compares the stamp.
+     *          A world change drops unsaved picks and restores the active preset for the new body.
      */
     static void ensure_target_table_current() noexcept
     {
@@ -4332,17 +3398,9 @@ namespace Transmog::prefab_wrapper_swap
         if (active_idx < 1 || active_idx > 3)
             return;
 
-        // Deriving a target needs the per-slot prefab catalog, and on a cold load that arrives in TWO phases: the
-        // StringInfo walk, then the loader-registry merge, with the catalog published only after the second. A reader
-        // landing in that window resolves every target against an empty catalog, warns "variant meshes ... absent
-        // from this slot's catalog (0 entries)" on every slot, and shows the carrier's visual instead.
-        //
-        // Worse than the noise: the stamp is written BEFORE the rebuild, so that empty result records as current
-        // for this (world, character) and no later reader retries it.
-        //
-        // Deferring is the fix. Leaving the stamp untouched means the next reader - the next socket build or apply,
-        // both of which happen right after the catalog lands - rebuilds properly.
-        if (!s_catalog_populated.load(std::memory_order_acquire))
+        // A cold start can expose native names before the item table supplies carrier sources.
+        // An early stamp suppresses the retry after the complete catalog arrives.
+        if (!s_sources_ready.load(std::memory_order_acquire))
             return;
 
         {
@@ -4429,26 +3487,9 @@ namespace Transmog::prefab_wrapper_swap
 
     void resync_to_preset() noexcept
     {
-        // Drop every uncommitted prefab pick, then rebuild the per-slot target table from what remains.
-        //
-        // The selection rows deliberately SURVIVE a lot - they exist so switching editing character does not throw
-        // away work in progress. A save-load is different: the preset on disk is the truth, and a pick that was never
-        // committed to it must not dress the new body. PresetManager::apply_to_state re-mirrors the preset's own
-        // picks immediately after this, so clearing here loses nothing the preset still asks for.
-        //
-        // TARGETS ONLY. The source column is not a pick - nothing in the UI writes it, every set_selection caller
-        // passes the source straight back in unchanged, and ensure_default_sources_seeded derives it from the
-        // character's carrier item exactly once behind a latch that never resets. Clearing it here therefore does not
-        // get re-derived: selection_src_index returns -1 for every slot of every character from the first save-load
-        // or character switch onward, and stays there. The visible symptom is the picker's "Prefabs" checkbox
-        // vanishing everywhere, since that is gated on the slot having a source. The swap itself keeps working, which
-        // is what hides the breakage - apply_selections_to_swap_map derives its source from the carrier item rather
-        // than from this column. Same reasoning as the note in reset_per_char_state.
-        {
-            std::scoped_lock lk(s_map_mtx);
-            for (auto &row : s_sel_tgt_idx_per_char)
-                row.fill(-1);
-        }
+        // A save load must discard unsaved picks before the preset restores each character.
+        std::scoped_lock lock(s_catalog_mtx);
+        s_targets.fill(EMPTY_SELECTION);
     }
 
     void rebuild_target_table() noexcept
@@ -4460,6 +3501,7 @@ namespace Transmog::prefab_wrapper_swap
     }
 
     void park_slot_target_for_sweep(std::uint16_t prev_item_id) noexcept
+    try
     {
         if (prev_item_id == 0)
             return;
@@ -4483,6 +3525,10 @@ namespace Transmog::prefab_wrapper_swap
             wrappers.size(),
             prev_item_id
         );
+    }
+    catch (const std::exception &error)
+    {
+        (void)DMK::log().try_log(DMK::LogLevel::Warning, "[prefab-swap] Stale wrapper lookup failed: {}", error.what());
     }
 
     void sweep_after_slot_apply() noexcept
@@ -4558,11 +3604,10 @@ namespace Transmog::prefab_wrapper_swap
                     std::unordered_set<std::string> target_names;
                     for (auto t : targets)
                     {
-                        auto nm = wrapper_inline_name(t);
-                        if (nm.empty())
-                            nm = wrapper_name_for_log(t); // catalog fallback
-                        if (!nm.empty())
-                            target_names.insert(std::move(nm));
+                        if (auto name = wrapper_inline_name(t); !name.empty())
+                            target_names.insert(std::move(name));
+                        else if (const auto prefab = prefab_for_wrapper(t))
+                            target_names.insert(prefab->name);
                     }
 
                     // Enumerate what is ACTUALLY attached and unlink through each record's OWN identity pointer. Our
@@ -4615,18 +3660,13 @@ namespace Transmog::prefab_wrapper_swap
                             if (canonical == 0)
                             {
                                 const auto nm = wrapper_inline_name(static_cast<std::uintptr_t>(ident));
-                                std::scoped_lock ck(s_catalog_mtx);
-                                for (const auto &cat : s_slot_catalogs)
+                                const auto catalog = catalog_snapshot();
+                                const int index = catalog ? index_of(*catalog, nm) : -1;
+                                if (index >= 0)
                                 {
-                                    for (const auto &ce : cat)
-                                        if (ce.name == nm && !ce.wrappers.empty() &&
-                                            DMK::memory::is_plausible_ptr(DMK::Address{ce.wrappers.front()}))
-                                        {
-                                            canonical = ce.wrappers.front();
-                                            break;
-                                        }
-                                    if (canonical != 0)
-                                        break;
+                                    const auto wrapper = (*catalog)[index].wrappers.front();
+                                    if (DMK::memory::is_plausible_ptr(DMK::Address{wrapper}))
+                                        canonical = wrapper;
                                 }
                             }
                             victims.push_back(canonical != 0 ? canonical : static_cast<std::uintptr_t>(ident));

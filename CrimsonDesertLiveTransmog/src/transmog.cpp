@@ -190,13 +190,6 @@ namespace Transmog
         }
     }
 
-    // Player-component layout
-    //
-    // Auth-table geometry (container pointer, entry stride, field offsets) lives in auth_table.hpp - one copy for
-    // the whole mod, because the whole struct moves as a unit on patch day.
-
-    // Public interface
-
     static __int64 get_player_a1()
     {
         auto a1 = player_a1().load(std::memory_order_acquire);
@@ -470,8 +463,7 @@ namespace Transmog
                 if (!Transmog::slot_enabled(i))
                     continue;
                 const auto tslot = static_cast<TransmogSlot>(i);
-                const int cur_src = pws::selection_src_index(tslot);
-                pws::set_selection(tslot, cur_src, -1, "capture");
+                pws::clear_selection(tslot);
             }
 
             for (std::size_t i = 0; i < SLOT_COUNT; ++i)
@@ -538,8 +530,7 @@ namespace Transmog
             if (!Transmog::slot_enabled(i))
                 continue;
             const auto tslot = static_cast<TransmogSlot>(i);
-            const int cur_src = pws::selection_src_index(tslot);
-            pws::set_selection(tslot, cur_src, -1, "capture");
+            pws::clear_selection(tslot);
         }
 
         for (std::size_t i = 0; i < SLOT_COUNT; ++i)

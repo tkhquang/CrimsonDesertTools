@@ -215,21 +215,14 @@ namespace Transmog
                     const char *slot_label = slot_row.display_name;
                     const char *slot_label_ui = lang::t(slot_row.lang_key, slot_label);
 
-                    // Lazy sync: when the pws module has a target selection for this slot but the UI label is empty,
-                    // derive the label from the catalog. Covers boot-time auto-apply (preset's stored prefab_name
-                    // resolved by pws after the heap walk completes) and any other path that mutates pws selections
-                    // without going through the picker.
+                    // Preset loads and catalog refreshes can replace a pick while the popup stays open.
                     {
                         namespace pws = Transmog::prefab_wrapper_swap;
                         const auto tslot = static_cast<TransmogSlot>(i);
-                        const int tgt_idx = pws::selection_tgt_index(tslot);
-                        if (tgt_idx >= 0 && ui.picked_prefab_name.empty())
-                        {
-                            const auto &cat = pws::slot_catalog(tslot);
-                            if (static_cast<std::size_t>(tgt_idx) < cat.size())
-                                ui.picked_prefab_name = cat[tgt_idx].name;
-                        }
-                        else if (tgt_idx < 0 && !ui.picked_prefab_name.empty())
+                        const auto selected = pws::selected_prefab(tslot);
+                        if (selected && ui.picked_prefab_name != selected->name)
+                            ui.picked_prefab_name = selected->name;
+                        else if (!selected && !ui.picked_prefab_name.empty())
                         {
                             ui.picked_prefab_name.clear();
                         }
@@ -332,62 +325,36 @@ namespace Transmog
                             ImGui::PopStyleColor(); // Text
                         ImGui::PopStyleVar();       // ButtonTextAlign
 
-                        // out_prefab_idx contract from the popup:
-                        //   -1: popup did NOT touch the body-mesh (real item
-                        //       or "(none) item" was picked) - leave any
-                        //       prior body-mesh selection alone.
-                        //   -2: explicit "clear body-mesh override" pick.
-                        //   >=0: prefab N picked.
-                        int prefab_idx = -1;
-                        if (table_ready && draw_item_picker_popup(
-                                               "##slot_picker",
-                                               ui,
-                                               static_cast<TransmogSlot>(i),
-                                               m.target_item_id,
-                                               s_auto_apply,
-                                               i,
-                                               &prefab_idx
-                                           ))
+                        auto pick = PickerResult::NoChange;
+                        if (table_ready)
+                        {
+                            pick = draw_item_picker_popup(
+                                "##slot_picker",
+                                ui,
+                                static_cast<TransmogSlot>(i),
+                                m.target_item_id,
+                                s_auto_apply,
+                                i
+                            );
+                        }
+                        if (pick != PickerResult::NoChange)
                         {
                             std::snprintf(ui.hex_buf, sizeof(ui.hex_buf), "%04X", m.target_item_id);
 
                             namespace pws = Transmog::prefab_wrapper_swap;
                             const auto tslot = static_cast<TransmogSlot>(i);
-                            const int cur_src = pws::selection_src_index(tslot);
 
-                            if (prefab_idx >= 0 || prefab_idx == -2)
+                            if (pick == PickerResult::Prefab || pick == PickerResult::ClearPrefab)
                             {
-                                // Body-mesh interaction. Selection only - the swap map is rebuilt on the next apply
-                                // via notify_apply_starting (apply-only lifecycle, mirroring the carrier pattern).
-                                pws::set_selection(tslot, cur_src, (prefab_idx >= 0) ? prefab_idx : -1, "ui-picker");
-
-                                // Update the per-slot UI label state. On a prefab pick (>= 0) we pull the name straight
-                                // out of the catalog; on an explicit clear (-2) we drop the label so the row reverts to
-                                // showing the carrier item.
-                                if (prefab_idx >= 0)
+                                if (pick == PickerResult::Prefab)
                                 {
-                                    const auto &cat = pws::slot_catalog(tslot);
-                                    if (static_cast<std::size_t>(prefab_idx) < cat.size())
-                                    {
-                                        ui.picked_prefab_name = cat[static_cast<std::size_t>(prefab_idx)].name;
-                                    }
-                                    // Force the carrier into the ACTIVE CHARACTER's carrier so the source wrapper (e.g.
-                                    // cd_phw_00_ub_00_0163_index01 for
-                                    // Damiane chest) becomes resident and the swap-map hook can match it. Without this
-                                    // step, picking a prefab while controlling
-                                    // Wellsknight leaves the engine with
-                                    // Wellsknight wrappers and the hook never fires. The carrier is forced
-                                    // per-character so
-                                    // Damiane / Oongka use their own carriers rather than Kliff's.
+                                    // The swap hook needs the carrier for the character under edit.
                                     force_active_character_carrier_for_picked_slots();
                                 }
                                 else
                                 {
-                                    // Explicit body-mesh clear (-2): drop the label AND restore the slot's carrier to
-                                    // whatever the user had before the prefab pick auto-borrowed Kliff. Without this
-                                    // restore, the slot stays stuck on the
-                                    // Kliff plate carrier (e.g. 0x1521 for helm) instead of reverting to the user's
-                                    // underlying preset gear (e.g. Wellsknight 0x1520).
+                                    // Restore the item the slot held before the picker borrowed a carrier.
+                                    pws::clear_selection(tslot);
                                     ui.picked_prefab_name.clear();
                                     if (ui.prior_carrier_saved)
                                     {
@@ -397,72 +364,32 @@ namespace Transmog
                                     }
                                 }
 
-                                // Set the force-apply flag UNCONDITIONALLY (regardless of s_auto_apply). When the new
-                                // carrier id equals the prior one (e.g. re-picking a body-mesh prefab on the same
-                                // Kliff carrier 0x1521), staged/last_ids match, so without this flag
-                                // has_pending_changes returns false, the Apply All button stays grayed out, and a
-                                // manual apply hits the dispatcher's `targetId == prev_id` early-out anyway. Setting
-                                // the flag ensures (a) the Apply All button activates and (b) the dispatcher bypasses
-                                // the early-out while leaving last_ids[i] intact, so Phase A `tear_down_fake` runs
-                                // against 0x1521 and the engine's natural-pipeline hook substitutes src->tgt to clean
-                                // up the prior body-mesh target wrapper. When ids differ (e.g. body-mesh clear that
-                                // restored Wellsknight 0x1520 over the prior Kliff 0x1521), the dispatcher's own change
-                                // detection covers it - the flag is harmless.
+                                // A new prefab can reuse the same carrier ID. Force an apply so the old visual
+                                // detaches.
                                 if (last_applied_ids()[i] == m.target_item_id)
                                     force_apply_pending()[i] = true;
                                 if (s_auto_apply)
                                 {
                                     flag_enabled().store(true, std::memory_order_relaxed);
-                                    // Body-mesh picks require the natpipe-hook to substitute the source wrapper for the
-                                    // editing character's body. That hook reads
-                                    // s_swap_map_per_char[s_active_char_idx-1] at entry, and only the full multi-actor
-                                    // apply path drives s_active_char_idx per CCOIA (PresetManager::apply_to_state
-                                    // binds it for each character in the sweep). The single-slot path runs against the
-                                    // controlled actor only - when the user edits Damiane/Oongka while controlling
-                                    // Kliff, the slot path byte-patches Kliff and never triggers a body re-bind for the
-                                    // editing character, so the substitution never fires and the carrier renders
-                                    // natural (e.g. Demenisian Uniform).
+                                    // Only a full apply binds each actor to its own swap map.
                                     manual_apply();
                                 }
-                                DMK::log().info(
-                                    "[picker] slot={} BODY-MESH {}={} (srcSeeded={}) - carrier=0x{:04X} auto-applied",
+                                (void)DMK::log().try_log(
+                                    DMK::LogLevel::Info,
+                                    "[picker] slot={} prefab='{}' carrier=0x{:04X} instant={}",
                                     slot_label,
-                                    (prefab_idx >= 0) ? "prefab_idx" : "cleared",
-                                    (prefab_idx >= 0) ? prefab_idx : 0,
-                                    cur_src >= 0,
-                                    m.target_item_id
+                                    ui.picked_prefab_name,
+                                    m.target_item_id,
+                                    s_auto_apply
                                 );
                             }
                             else
                             {
-                                // Real item or "(none) item" pick. The carrier item_id was already updated by the
-                                // popup. We also drop any prior body-mesh prefab label for this slot - picking a real
-                                // item is the user's signal to revert to plain carrier mode. The existing body-mesh
-                                // swap selection is also cleared via reactivate so the two states stay mutually
-                                // exclusive.
+                                // A direct item pick supersedes the override even if a preset just changed the label.
                                 const bool had_prior = !ui.picked_prefab_name.empty();
-
-                                // Drop the body-mesh selection UNCONDITIONALLY, not only when the UI label happens to
-                                // be populated. The label and the pws target index can disagree: a preset load
-                                // restores the selection but fills the label lazily, so a slot can carry a live prefab
-                                // target with an empty label. Gating on the label then leaves the selection alive, the
-                                // carrier gets re-forced on the next apply, and picking "(none)" appears to do
-                                // nothing. The two states are meant to be mutually exclusive, so clearing is always
-                                // correct here.
-                                pws::set_selection(tslot, pws::selection_src_index(tslot), -1, "ui-clear");
-                                if (had_prior)
-                                {
-                                    ui.picked_prefab_name.clear();
-                                    // Drop the saved prior-carrier snapshot. The user explicitly picked a new real
-                                    // item, so the popup-set m.target_item_id is authoritative - restoring the prior
-                                    // carrier here clobbers the fresh pick.
-                                    ui.prior_carrier_saved = false;
-                                }
-                                // Set the force-apply flag UNCONDITIONALLY so has_pending_changes also returns true
-                                // when the user clears a prefab pick onto a real item that happens to share the prior
-                                // auto-borrowed Kliff carrier id (e.g. helm 0x1521 -> 0x1521). Without it the Apply
-                                // All button stays grayed out. The dispatcher's normal change detection covers the
-                                // different-id case, so the flag is harmless there.
+                                pws::clear_selection(tslot);
+                                ui.picked_prefab_name.clear();
+                                ui.prior_carrier_saved = false;
                                 if (had_prior && last_applied_ids()[i] == m.target_item_id)
                                     force_apply_pending()[i] = true;
                                 if (s_auto_apply)
@@ -564,9 +491,8 @@ namespace Transmog
                         {
                             namespace pws = Transmog::prefab_wrapper_swap;
                             const auto tslot = static_cast<TransmogSlot>(i);
-                            const int cur_src = pws::selection_src_index(tslot);
                             ui.picked_prefab_name.clear();
-                            pws::set_selection(tslot, cur_src, -1, "ui-clear-all");
+                            pws::clear_selection(tslot);
                         }
                         if (s_auto_apply)
                         {

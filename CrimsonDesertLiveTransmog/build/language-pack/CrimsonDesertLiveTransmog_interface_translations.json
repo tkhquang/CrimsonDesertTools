@@ -548,9 +548,9 @@
           "text": "精确"
         },
         "picker.prefab_exact.tip": {
-          "en": "Limit the list to prefabs whose body-mesh family matches this slot. Untick to browse the full cross-slot catalog.",
+          "en": "Show prefabs for this slot. Clear Exact to search all slots.",
           "where": "Item picker popup",
-          "text": "仅显示身体网格系列与当前槽位匹配的 prefab。取消勾选可浏览完整的跨槽位目录。"
+          "text": "仅显示适用于当前槽位的 prefab。取消勾选“精确”可搜索所有槽位。"
         },
         "picker.prefab_keep_open": {
           "en": "Keep open",
@@ -562,20 +562,15 @@
           "where": "Item picker popup",
           "text": "每次选定后保持选择器打开，方便快速比较 prefab。取消勾选则点击后自动关闭。"
         },
-        "picker.prefab_row_unloaded": {
-          "en": "[%s] %s  (unloaded)",
-          "where": "Item picker popup",
-          "text": "[%s] %s  （未加载）"
-        },
         "picker.prefabs_mode": {
           "en": "Prefabs mode (cross-slot)",
           "where": "Item picker popup - dimmed text",
           "text": "Prefab 模式（跨槽位）"
         },
         "picker.prefabs_mode.tip": {
-          "en": "Browse all body-mesh prefabs across every slot. The search bar filters across the merged prefab list. Picking applies to the prefab's native slot.",
+          "en": "Search by prefab name. The selected prefab applies to this slot.",
           "where": "Item picker popup",
-          "text": "浏览所有槽位的身体网格 prefab。搜索框会在合并后的 prefab 列表中筛选。选定后会应用到该 prefab 原生所属的槽位。"
+          "text": "按 prefab 名称搜索。选中的 prefab 会应用到当前槽位。"
         },
         "picker.safe_only": {
           "en": "Safe only",

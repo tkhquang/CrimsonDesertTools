@@ -177,9 +177,7 @@ namespace Transmog
             s_slot_ui[i].picked_prefab_name.clear();
             s_slot_ui[i].prior_carrier_saved = false;
             const auto tslot = static_cast<Transmog::TransmogSlot>(i);
-            // Clear the body-mesh tgt selection. Source is left intact so future picks reuse the same auto-seeded src.
-            const int cur_src = pws::selection_src_index(tslot);
-            pws::set_selection(tslot, cur_src, -1, "ui-reset-all");
+            pws::clear_selection(tslot);
         }
         // Selections only: the actual swap-map rebuild happens on the next apply via notify_apply_starting (apply-only
         // lifecycle, mirroring the carrier hybrid pattern).
@@ -265,15 +263,7 @@ namespace Transmog
         return false;
     }
 
-    // Returns true when slot_mappings differs from the active preset's persisted slots, i.e. the user edited rows in
-    // the overlay but has not committed the change back into the JSON preset via Save. Used to tint the Save button so
-    // unsaved work is visible.
-    //
-    // Prefab picks are session-only: when one is active, the slot's live `mappings[i].target_item_id` was
-    // force-borrowed by `force_active_character_carrier_for_picked_slots()` to the active character's carrier id, NOT
-    // the user's saved item_id. The saved item_id snapshot is captured into `prior_carrier_active/ItemId` on the first
-    // prefab pick. Compare THAT against the JSON when a prefab pick is in flight, otherwise the Save button stays "Save
-    // *" forever even when the saved state matches.
+    /// Compare each staged target with the preset. The carrier can differ even when the prefab name matches.
     [[nodiscard]] bool has_pending_save() noexcept
     {
         namespace pws = Transmog::prefab_wrapper_swap;
@@ -297,18 +287,9 @@ namespace Transmog
 
             const auto tslot = static_cast<Transmog::TransmogSlot>(i);
 
-            // Live prefab name from pws (source of truth for the session, re-read every frame so picker mutations and
-            // preset loads both surface here).
-            const int tgt_idx = pws::selection_tgt_index(tslot);
-            // A view, not a copy: this function is noexcept and an allocation failure here terminates the process.
-            // slot_catalog() hands back a reference to storage that outlives this loop.
-            std::string_view staged_prefab_name;
-            if (tgt_idx >= 0)
-            {
-                const auto &cat = pws::slot_catalog(tslot);
-                if (static_cast<std::size_t>(tgt_idx) < cat.size())
-                    staged_prefab_name = cat[tgt_idx].name;
-            }
+            // The shared entry keeps the name valid if the worker publishes a new catalog.
+            const auto selected = pws::selected_prefab(tslot);
+            const std::string_view staged_prefab_name = selected ? selected->name : std::string_view{};
 
             // Prefab name mismatch -> pending. Covers both directions:
             // user added/changed a prefab AND user cleared a saved one.
@@ -323,10 +304,7 @@ namespace Transmog
             if (!p->slots[i].prefab_name.empty())
                 continue;
 
-            // Plain carrier slot. If the user has a session-only prefab pick on this slot (saved preset has no prefab,
-            // live pws does), the prefab-name compare above already returned pending - so we will not reach here.
-            // prior_carrier_saved still matters for the inverse: the user is mid-pick, has not applied, and the
-            // snapshot holds the originally-saved carrier.
+            // A borrowed carrier can mask the state that preceded a prefab preview.
             const auto &ui = s_slot_ui[i];
             const bool prefab_borrow = ui.prior_carrier_saved;
             const bool staged_active = prefab_borrow ? ui.prior_carrier_active : mappings[i].active;
@@ -339,9 +317,7 @@ namespace Transmog
         return false;
     }
 
-    // Force the carrier item for each slot that has a session-only prefab pick to the editing-target character's
-    // default carrier (from carrier_defaults.hpp). pws swaps are keyed by the source wrapper that THAT character's body
-    // emits, so the matching carrier must be resident at apply time or the swap silently no-ops.
+    /// Equip the character's carrier so the swap hook can identify its source wrapper.
     void force_active_character_carrier_for_picked_slots()
     {
         // For each slot with a picked prefab, force the carrier item to THE BODY THIS APPLY TARGETS. Use the central

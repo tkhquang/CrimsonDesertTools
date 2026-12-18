@@ -92,6 +92,7 @@ namespace Transmog
                         std::filesystem::path{DMK::filesystem::get_runtime_directory()} / DISPLAY_NAMES_FILE
                     );
                 }
+                prefab_wrapper_swap::on_item_catalog_ready();
                 if (flag_dump_item_catalog().load(std::memory_order_relaxed))
                     ItemNameTable::instance().dump_catalog_tsv();
                 if (flag_dump_item_prefabs().load(std::memory_order_relaxed))
@@ -1490,11 +1491,7 @@ namespace Transmog
                         // hydrates them.
                         reset_all_applied_state();
                         prefab_wrapper_swap::reset_per_char_state();
-                        // Re-populate the body-mesh prefab catalog. Save loads can rotate the AppearanceTableLoader
-                        // registry's resident wrapper set as zone-/ archetype-specific assets stream in/out, and the
-                        // picker dropdown otherwise stays pinned to the boot snapshot until the user clicks "Refresh
-                        // Catalog" manually. Idempotent and cheap (~5ms StringInfo walk + ~10ms registry enum). Fires
-                        // once per save-load tick.
+                        // A save load can replace resident loader keys, even if the item table stays intact.
                         prefab_wrapper_swap::populate_slot_catalogs();
                     }
                     prev_user = cur_user;

@@ -18,8 +18,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 
 using json = nlohmann::json;
 
@@ -1503,25 +1505,8 @@ namespace Transmog
     {
         namespace pws = Transmog::prefab_wrapper_swap;
 
-        // Bind the editing character into pws before the active_preset() early-out below. Only apply_to_state() binds
-        // s_active_char_idx. The picker's body-mesh path (set_selection plus the Instant-Apply manual_apply) does not.
-        // For a character with no saved preset (active_preset() == nullptr) the bind therefore has to happen here,
-        // ahead of the early return - otherwise the prefab-swap map stays unbound, apply_selections_to_swap_map()
-        // bails at its active_idx < 1 guard, and the picked body mesh renders as the bare carrier instead of the chosen
-        // prefab. The bind is independent of the preset, so set_selection can still mirror picks into the correct
-        // per-char row and the swap arms.
-        //
-        // Snapshot the editing character ONCE and resolve everything from that snapshot.
-        //
-        // m_editing_character must NOT be read twice here - once for the bind and again inside active_preset(), which
-        // re-reads the member. The load-detect thread mutates it through set_active_character ->
-        // rotate_editing_target_to, so it can change BETWEEN the two reads: the bind then names one character while
-        // the preset that follows belongs to another, and the restore loop below writes that preset's prefab picks
-        // into the bound character's per-character row. Every later identity check passes, because by then the rows
-        // genuinely ARE the bound character's registered selections, so neither the body ownership guards nor the
-        // mappings-owner stamp can catch it.
-        //
-        // active_preset_of() is the read-only by-name sibling that exists for this reason.
+        // A character without a saved preset still needs a bound picker. Capture the character once so a
+        // concurrent switch cannot direct the preset's targets to another row.
         const std::string editing = m_editing_character;
         const auto bound_idx = CDCore::character_idx_from_name(editing);
         pws::set_active_char_idx(bound_idx);
@@ -1591,40 +1576,14 @@ namespace Transmog
         // leaves a window where the stamp says one character and the contents are still the previous one's.
         slot_mappings_owner().store(bound_idx, std::memory_order_release);
 
-        // Sync body-mesh prefab selections. For each slot, if the preset stores a prefab_name, look it up in the slot's
-        // catalog and set the pws target index. Empty prefab_name clears the target (slot reverts to plain carrier
-        // rendering). While the catalog is unpopulated (boot heap walk in progress) resolution silently misses. The
-        // boot thread re-runs apply_to_state when populate_slot_catalogs finishes, so the selection lands as soon as
-        // the data is available.
-        for (std::size_t i = 0; i < SLOT_COUNT; ++i)
+        // A disabled slot must clear any override from a prior preset.
+        std::array<std::string_view, SLOT_COUNT> names{};
+        for (std::size_t i = 0; i < names.size(); ++i)
         {
-            const auto tslot = static_cast<TransmogSlot>(i);
-            const int cur_src = pws::selection_src_index(tslot);
-            // Force-clear any persisted pws selection on disabled slots so a legacy preset's body-mesh prefab cannot
-            // keep a target index live, which the natural-pipeline hook otherwise still applies against.
-            if (!Transmog::slot_enabled(i))
-            {
-                pws::set_selection(tslot, cur_src, -1, "apply_to_state", bound_idx);
-                continue;
-            }
-            const auto &name = p->slots[i].prefab_name;
-            if (name.empty())
-            {
-                pws::set_selection(tslot, cur_src, -1, "apply_to_state", bound_idx);
-                continue;
-            }
-            const auto &cat = pws::slot_catalog(tslot);
-            int found = -1;
-            for (std::size_t k = 0; k < cat.size(); ++k)
-            {
-                if (cat[k].name == name)
-                {
-                    found = static_cast<int>(k);
-                    break;
-                }
-            }
-            pws::set_selection(tslot, cur_src, found, "apply_to_state", bound_idx);
+            if (slot_enabled(i))
+                names[i] = p->slots[i].prefab_name;
         }
+        pws::restore_selections(bound_idx, names);
     }
 
     Preset PresetManager::capture_from_state(const std::string &name)
@@ -1649,16 +1608,10 @@ namespace Transmog
             p.slots[i].active = mappings[i].active;
             p.slots[i].item_id = mappings[i].target_item_id;
 
-            // Capture the active body-mesh prefab name (target side of the swap) so it is restored on next load. The
-            // src side is the hardcoded Kliff default and need not be persisted.
+            // The carrier depends on the character. Only the target name belongs in the preset.
             const auto tslot = static_cast<TransmogSlot>(i);
-            const int tgt_idx = pws::selection_tgt_index(tslot);
-            if (tgt_idx >= 0)
-            {
-                const auto &cat = pws::slot_catalog(tslot);
-                if (static_cast<std::size_t>(tgt_idx) < cat.size())
-                    p.slots[i].prefab_name = cat[tgt_idx].name;
-            }
+            if (const auto selected = pws::selected_prefab(tslot))
+                p.slots[i].prefab_name = selected->name;
 
             // With a body-mesh prefab set, the carrier item_id is an internal implementation detail: the
             // auto-borrowed Kairos plate that feeds the source wrapper. Do not persist item_name for these slots. The
